@@ -89,6 +89,14 @@ static void config_console_send_line(const char *line) {
   assert(strncmp(line, "EV", 2) == 0); events++;
 }
 static void secure_wipe(void *out, size_t length) { memset(out, 0, length); }
+static bool active_ble_mode(void) { return false; }
+static uint32_t active_hid_session_id(void) { return hid_session_id(); }
+static uint32_t ble_transport_session_id(void) { return 0; }
+static bool ble_transport_console_ready(void) { return false; }
+static bool ble_transport_hid_ready(void) { return false; }
+static void config_console_send_event_line(const char *line) {
+  config_console_send_line(line);
+}
 
 /* request */
 /* submit */

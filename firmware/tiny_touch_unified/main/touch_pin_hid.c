@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ble_transport.h"
 #include "class/hid/hid_device.h"
 #include "config_console.h"
 #include "device_config.h"
@@ -142,6 +143,28 @@ static void hid_finish_report(bool success) {
   hid_wake(NULL);
 }
 
+#define BLE_HID_MIN_TYPING_DELAY_MS 10
+
+static bool active_ble_mode(void) {
+  return device_config_mode() == DEVICE_MODE_BLE;
+}
+
+static uint32_t active_hid_session_id(void) {
+  return active_ble_mode() ? ble_transport_session_id() : hid_session_id();
+}
+
+static bool active_hid_ready(void) {
+  return active_ble_mode() ? ble_transport_hid_ready() : tud_hid_ready();
+}
+
+static uint16_t effective_typing_delay_ms(void) {
+  uint16_t configured = device_config_typing_delay_ms();
+  if (active_ble_mode() && configured < BLE_HID_MIN_TYPING_DELAY_MS) {
+    return BLE_HID_MIN_TYPING_DELAY_MS;
+  }
+  return configured;
+}
+
 static bool wait_hid_ready(uint32_t session) {
   TickType_t started = xTaskGetTickCount();
   while (!tud_hid_ready() || hid_transfer_status() == HID_PENDING) {
@@ -159,14 +182,26 @@ static bool wait_after_hid_report(int64_t deadline, uint32_t session) {
     if (esp_timer_start_once(hid_pacing_timer, remaining) != ESP_OK) return false;
     xSemaphoreTake(hid_signal, pdMS_TO_TICKS(2000));
     (void)esp_timer_stop(hid_pacing_timer);
-    if (hid_transfer_status() != HID_COMPLETE || hid_session_id() != session) return false;
+    if (active_ble_mode()) {
+      if (!ble_transport_hid_ready() || ble_transport_session_id() != session) return false;
+    } else if (hid_transfer_status() != HID_COMPLETE || hid_session_id() != session) {
+      return false;
+    }
   }
   return true;
 }
 
 static bool send_hid_report(uint8_t modifier, const uint8_t *keys, uint32_t session) {
+  if (active_ble_mode()) {
+    if (!ble_transport_hid_ready() || ble_transport_session_id() != session) return false;
+    static const uint8_t zero_keys[6] = {0};
+    if (!ble_transport_hid_send_report(modifier, keys ? keys : zero_keys)) return false;
+    if (!ble_transport_hid_ready() || ble_transport_session_id() != session) return false;
+    int64_t earliest_next = esp_timer_get_time() + effective_typing_delay_ms() * 1000LL;
+    return wait_after_hid_report(earliest_next, session);
+  }
   if (!wait_hid_ready(session)) return false;
-  int64_t earliest_next = esp_timer_get_time() + device_config_typing_delay_ms() * 1000LL;
+  int64_t earliest_next = esp_timer_get_time() + effective_typing_delay_ms() * 1000LL;
   hid_set_transfer(HID_PENDING);
   if (!tud_hid_keyboard_report(0, modifier, keys)) {
     hid_set_transfer(HID_FAILED);
@@ -192,7 +227,7 @@ static bool send_key(uint8_t modifier, uint8_t key, uint32_t session) {
 }
 
 static bool type_ascii_in_session(const uint8_t *data, size_t length, uint32_t session) {
-  if (hid_session_id() != session) return false;
+  if (active_hid_session_id() != session) return false;
   // Validate the complete payload before emitting any key. A malformed helper
   // response must never leave a password prefix in the focused field.
   for (size_t i = 0; i < length; i++) {
@@ -208,7 +243,8 @@ static bool type_ascii_in_session(const uint8_t *data, size_t length, uint32_t s
 failed:
   // Never submit Enter after a partial password. Release any pressed key if
   // the transport can still accept it; a pending transfer must finish first.
-  if (hid_session_id() == session && tud_hid_ready() && hid_transfer_status() != HID_PENDING) {
+  if (active_hid_session_id() == session && active_hid_ready() &&
+      (active_ble_mode() || hid_transfer_status() != HID_PENDING)) {
     (void)send_hid_report(0, NULL, session);
   }
   return false;
@@ -410,6 +446,21 @@ bool touch_pin_hid_prove(const char *request, char result[65]) {
 
 static bool begin_password_request(const char *nonce, uint32_t session) {
   xQueueReset(password_responses);
+  if (active_ble_mode()) {
+    if (ble_transport_session_id() != session || !ble_transport_console_ready()) {
+      return false;
+    }
+    taskENTER_CRITICAL(&hid_transfer_lock);
+    memcpy(password_request_nonce, nonce, sizeof(password_request_nonce));
+    taskEXIT_CRITICAL(&hid_transfer_lock);
+    if (ble_transport_session_id() != session) {
+      taskENTER_CRITICAL(&hid_transfer_lock);
+      password_request_nonce[0] = '\0';
+      taskEXIT_CRITICAL(&hid_transfer_lock);
+      return false;
+    }
+    return true;
+  }
   taskENTER_CRITICAL(&hid_transfer_lock);
   bool current = hid_session == session;
   if (current) memcpy(password_request_nonce, nonce, sizeof(password_request_nonce));
@@ -439,17 +490,32 @@ static bool valid_password_skip(const char *response, const char *nonce,
   return false;
 }
 
+static bool active_console_ready(uint32_t session) {
+  if (active_ble_mode()) {
+    return ble_transport_session_id() == session &&
+           ble_transport_console_ready() &&
+           ble_transport_hid_ready();
+  }
+  return hid_session_id() == session;
+}
+
 static bool wait_for_password(const char *nonce, uint32_t session,
                               const device_hid_host_t *hosts, size_t host_count,
                               bool legacy, TickType_t timeout, char response[640],
                               uint8_t *password, size_t *password_length) {
   TickType_t started = xTaskGetTickCount();
   size_t capacity = *password_length;
-  while (hid_session_id() == session) {
+  while (active_console_ready(session)) {
     TickType_t elapsed = xTaskGetTickCount() - started;
-    if (elapsed >= timeout ||
-        xQueueReceive(password_responses, response, timeout - elapsed) != pdTRUE ||
-        hid_session_id() != session) return false;
+    if (elapsed >= timeout) return false;
+    TickType_t step = timeout - elapsed;
+    if (active_ble_mode() && step > pdMS_TO_TICKS(50)) {
+      step = pdMS_TO_TICKS(50);
+    }
+    if (xQueueReceive(password_responses, response, step) != pdTRUE) {
+      continue;
+    }
+    if (!active_console_ready(session)) return false;
     *password_length = capacity;
     bool valid = false;
     if (valid_password_skip(response, nonce, hosts, host_count)) {
@@ -470,7 +536,8 @@ static bool wait_for_password(const char *nonce, uint32_t session,
   return false;
 }
 
-static bool request_and_type_password(fingerprint_match_t match) {
+static bool request_and_type_password_in_session(fingerprint_match_t match,
+                                               uint32_t session) {
   uint8_t pairing_key[32];
   uint8_t nonce_bytes[16];
   uint8_t event_mac[32];
@@ -483,7 +550,6 @@ static bool request_and_type_password(fingerprint_match_t match) {
   device_hid_host_t hosts[DEVICE_CONFIG_MAX_HID_HOSTS] = {0};
   size_t password_length = sizeof(password);
   bool result = false;
-  uint32_t session = hid_session_id();
 
   size_t host_count = device_config_copy_hid_hosts(hosts);
   if (host_count == 0) return false;
@@ -500,7 +566,7 @@ static bool request_and_type_password(fingerprint_match_t match) {
     snprintf(event, sizeof(event), "EV %s %lu %u %u %s", nonce,
              (unsigned long)event_counter, match.slot, match.score, mac_hex);
     touch_pin_hid_log_event("hid_requested", match.slot);
-    config_console_send_line(event);
+    config_console_send_event_line(event);
     if (!wait_for_password(nonce, session, hosts, host_count, true,
                            pdMS_TO_TICKS(6000), response, password, &password_length)) goto done;
   } else {
@@ -518,10 +584,10 @@ static bool request_and_type_password(fingerprint_match_t match) {
     }
     if (used <= 0 || (size_t)used >= sizeof(event)) goto done;
     touch_pin_hid_log_event("hid_requested", match.slot);
-    config_console_send_line(event);
+    config_console_send_event_line(event);
     if (!wait_for_password(nonce, session, hosts, host_count, false,
                            pdMS_TO_TICKS(1500), response, password, &password_length)) {
-      if (hid_session_id() != session) goto done;
+      if (!active_console_ready(session)) goto done;
       password_length = sizeof(password);
       snprintf(material, sizeof(material), "EV|%s|%lu|%u|%u", nonce,
                (unsigned long)event_counter, match.slot, match.score);
@@ -530,7 +596,7 @@ static bool request_and_type_password(fingerprint_match_t match) {
       snprintf(event, sizeof(event), "EV %s %lu %u %u %s", nonce,
                (unsigned long)event_counter, match.slot, match.score, mac_hex);
       touch_pin_hid_log_event("hid_legacy_retry", match.slot);
-      config_console_send_line(event);
+      config_console_send_event_line(event);
       if (!wait_for_password(nonce, session, hosts, host_count, true,
                              pdMS_TO_TICKS(4500), response, password, &password_length)) goto done;
     }
@@ -551,6 +617,10 @@ done:
   secure_wipe(hosts, sizeof(hosts));
   secure_wipe(response, sizeof(response));
   return result;
+}
+
+static bool request_and_type_password(fingerprint_match_t match) {
+  return request_and_type_password_in_session(match, active_hid_session_id());
 }
 
 typedef enum {
@@ -670,11 +740,41 @@ static bool piv_entry_allowed(int64_t touched_at, bool reporter_active, uint32_t
 }
 
 static void handle_fingerprint_match(fingerprint_match_t match) {
-  if (device_config_mode() == DEVICE_MODE_HID) {
+  device_mode_t mode = device_config_mode();
+  if (mode == DEVICE_MODE_HID) {
     ESP_LOGI(TAG, "finger matched; requesting HID password");
     bool success = request_and_type_password(match);
     touch_pin_hid_log_event(success ? "hid_typed" : "hid_failed", match.slot);
     if (!success) ESP_LOGW(TAG, "HID helper request failed");
+  } else if (mode == DEVICE_MODE_BLE) {
+    if (!ble_transport_hid_ready() || !ble_transport_console_ready()) {
+      touch_pin_hid_log_event("ble_disconnected", match.slot);
+      ESP_LOGW(TAG, "BLE transport not ready for unlock");
+      return;
+    }
+    uint32_t session = ble_transport_session_id();
+    bool reporter_active;
+    if (!host_screen_unlocked_now(esp_timer_get_time(), &reporter_active)) {
+      if (!send_key(KEYBOARD_MODIFIER_LEFTSHIFT, 0, session)) {
+        if (ble_transport_session_id() == session && ble_transport_hid_ready()) {
+          (void)send_hid_report(0, NULL, session);
+        }
+        touch_pin_hid_log_event("ble_wake_failed", match.slot);
+        ESP_LOGW(TAG, "BLE wake key failed");
+        return;
+      }
+      touch_pin_hid_log_event("ble_wake_sent", match.slot);
+      if (ble_transport_session_id() != session ||
+          !ble_transport_hid_ready() || !ble_transport_console_ready()) {
+        touch_pin_hid_log_event("ble_disconnected", match.slot);
+        ESP_LOGW(TAG, "BLE disconnected during wake key");
+        return;
+      }
+    }
+    ESP_LOGI(TAG, "finger matched; requesting BLE HID password");
+    bool success = request_and_type_password_in_session(match, session);
+    touch_pin_hid_log_event(success ? "hid_typed" : "hid_failed", match.slot);
+    if (!success) ESP_LOGW(TAG, "BLE HID helper request failed");
   } else {
     // The PIV applet accepts this PIN. Emit it only after a verified background
     // fingerprint match, so the macOS smart-card PIN field can complete login.
@@ -862,16 +962,19 @@ void touch_pin_hid_usb_attached(void) {
 }
 
 void touch_pin_hid_usb_detached(void) {
+  bool ble_mode = active_ble_mode();
   taskENTER_CRITICAL(&hid_transfer_lock);
   hid_session++;
-  password_request_nonce[0] = '\0';
+  if (!ble_mode) password_request_nonce[0] = '\0';
   hid_transfer = HID_FAILED;
   taskEXIT_CRITICAL(&hid_transfer_lock);
-  // Wake a pending helper request immediately. The empty item cannot pass
-  // password authentication, and a new request resets the single-item queue.
-  static const char cancelled[640] = {0};
-  if (password_responses) xQueueOverwrite(password_responses, cancelled);
-  hid_wake(NULL);
+  if (!ble_mode) {
+    // Wake a pending helper request immediately. The empty item cannot pass
+    // password authentication, and a new request resets the single-item queue.
+    static const char cancelled[640] = {0};
+    if (password_responses) xQueueOverwrite(password_responses, cancelled);
+    hid_wake(NULL);
+  }
 }
 
 void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t len) {

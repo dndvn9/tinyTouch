@@ -108,6 +108,16 @@ static bool tud_hid_keyboard_report(uint8_t id, uint8_t modifier, const uint8_t 
   return true;
 }
 
+#define DEVICE_MODE_PIV 0
+#define DEVICE_MODE_HID 1
+#define DEVICE_MODE_BLE 2
+static int device_config_mode(void) { return DEVICE_MODE_HID; }
+static uint32_t ble_transport_session_id(void) { return 0; }
+static bool ble_transport_hid_ready(void) { return false; }
+static bool ble_transport_hid_send_report(uint8_t modifier, const uint8_t keys[6]) {
+  (void)modifier; (void)keys; return false;
+}
+
 /* implementation */
 
 static bool type_ascii(const uint8_t *data, size_t length) {

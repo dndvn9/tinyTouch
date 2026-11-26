@@ -5,6 +5,8 @@
 
 #define DEVICE_MODE_HID 0
 #define DEVICE_MODE_PIV 1
+#define DEVICE_MODE_BLE 2
+typedef int device_mode_t;
 #define KEYBOARD_MODIFIER_LEFTSHIFT 2
 #define pdMS_TO_TICKS(ms) ((ms) / 10)
 #define ESP_LOGI(...) ((void)0)
@@ -69,6 +71,13 @@ static void xSemaphoreTake(int signal, unsigned ticks) {
   advance_ms(timer_ms < ticks * 10 ? timer_ms : ticks * 10);
 }
 static int esp_timer_stop(int timer) { (void)timer; return ESP_OK; }
+static bool active_ble_mode(void) { return false; }
+static uint32_t ble_transport_session_id(void) { return 0; }
+static bool ble_transport_hid_ready(void) { return false; }
+static bool ble_transport_console_ready(void) { return false; }
+static bool send_hid_report(uint8_t modifier, const uint8_t *keys, uint32_t expected_session) {
+  (void)modifier; (void)keys; (void)expected_session; return false;
+}
 
 /* pacing */
 
@@ -106,6 +115,9 @@ static uint16_t device_config_piv_wake_delay_ms(void) { return wake_delay_ms; }
 static uint16_t device_config_piv_delay_ms(void) { return delay_ms; }
 static device_options_t device_config_options(void) { return options; }
 static bool request_and_type_password(fingerprint_match_t match) { (void)match; return false; }
+static bool request_and_type_password_in_session(fingerprint_match_t match, uint32_t expected) {
+  (void)match; (void)expected; return false;
+}
 static void piv_note_user_presence(void) { grants++; }
 static bool type_ascii_in_session(const uint8_t *data, size_t length, uint32_t expected) {
   assert(data && length == 6 && grants == 1 && expected == session);
