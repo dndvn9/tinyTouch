@@ -8,7 +8,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "macos"))
 from tinytouch_ports import MacSerialPorts, SerialPort, _location_string  # noqa: E402
+import tinytouch_ble  # noqa: E402
 import tinytouch_helper as helper  # noqa: E402
+import tinytouch_ports  # noqa: E402
 
 
 class NativeOwnershipTests(unittest.TestCase):
@@ -99,7 +101,11 @@ class HelperDiscoveryTests(unittest.TestCase):
             SerialPort("/dev/cu.fake", 0x303A, 0x4001, "invalid", "1-3"),
             SerialPort("/dev/cu.bt", None, None, None, ""),
         ]
-        with mock.patch.object(helper, "comports", return_value=ports):
+        with (
+            mock.patch.object(helper, "comports", return_value=ports),
+            mock.patch.object(tinytouch_ports, "comports", return_value=ports),
+            mock.patch.object(tinytouch_ble, "discover_ble_devices", return_value=[]),
+        ):
             self.assertEqual(helper.device_endpoints(), [
                 helper.DeviceEndpoint("TT-001122AABBCC", "/dev/cu.tt", "1-1")
             ])

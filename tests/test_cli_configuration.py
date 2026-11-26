@@ -212,7 +212,11 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("config list", error.getvalue())
 
     def test_ports_json_does_not_open_a_device(self):
-        with mock.patch.object(cli, "detect_ports", return_value=["/dev/cu.TT"]), mock.patch.object(cli, "foreground_session") as session:
+        with (
+            mock.patch.object(cli, "detect_ports", return_value=["/dev/cu.TT"]),
+            mock.patch.object(cli, "detect_ble_ports", return_value=[]),
+            mock.patch.object(cli, "foreground_session") as session,
+        ):
             self.invoke(["ports", "--json"])
         self.assertEqual(json.loads(self.output.getvalue()), ["/dev/cu.TT"])
         session.assert_not_called()

@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -118,7 +119,16 @@ def _make_minimal_bleak(
     modules = {
         "bleak": bleak_mod,
         "bleak.exc": exc_mod,
+        "bleak.backends": None,
         "bleak.backends.device": dev_mod,
+        "bleak.backends.corebluetooth": None,
+        "bleak.backends.corebluetooth.CentralManagerDelegate": None,
+        "CoreBluetooth": None,
+        "Foundation": None,
+        "CoreFoundation": None,
+        "objc": None,
+        "dispatch": None,
+        "libdispatch": None,
     }
     return modules, clients
 
@@ -213,8 +223,22 @@ class EndManager(Exception):
 
 class BleHelperIdentityAndDiscoveryTests(unittest.TestCase):
     def test_import_keeps_bleak_and_corebluetooth_lazy(self):
-        self.assertNotIn("bleak", sys.modules)
-        self.assertNotIn("CoreBluetooth", sys.modules)
+        script = (
+            "import sys; "
+            f"sys.path.insert(0, {str(MACOS_DIR)!r}); "
+            "import tinytouch_helper; "
+            "assert 'bleak' not in sys.modules, 'bleak loaded eagerly'; "
+            "assert 'CoreBluetooth' not in sys.modules, 'CoreBluetooth loaded eagerly'; "
+            "assert 'Foundation' not in sys.modules, 'Foundation loaded eagerly'; "
+            "assert 'objc' not in sys.modules, 'objc loaded eagerly'"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_port_identity_for_ble_skips_usb_comports(self):
         with mock.patch.object(

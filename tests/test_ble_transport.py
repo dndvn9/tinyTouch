@@ -267,6 +267,16 @@ def make_fake_bleak(
     return module, exc_module, state
 
 
+_ISOLATED_OBJC_MODULES = {
+    "CoreBluetooth": None,
+    "Foundation": None,
+    "CoreFoundation": None,
+    "objc": None,
+    "dispatch": None,
+    "libdispatch": None,
+}
+
+
 class LazyImportTests(unittest.TestCase):
     def test_importing_tinytouch_ble_does_not_load_bleak_or_corebluetooth(self):
         script = (
@@ -290,7 +300,10 @@ class LazyImportTests(unittest.TestCase):
         import tinytouch_ble
 
         fake_cb, _ = make_fake_core_bluetooth(state=5)
-        with mock.patch.dict(sys.modules, {"CoreBluetooth": fake_cb, "bleak": None}):
+        with mock.patch.dict(
+            sys.modules,
+            {**_ISOLATED_OBJC_MODULES, "CoreBluetooth": fake_cb, "bleak": None},
+        ):
             with tempfile.TemporaryDirectory() as directory:
                 with self.assertRaises(tinytouch_ble.BleUnavailableError):
                     tinytouch_ble.discover_ble_devices(
@@ -314,7 +327,9 @@ class BleConnectionTests(unittest.TestCase):
             mtu_size=mtu_size,
             serial_bytes=serial_bytes,
         )
-        with mock.patch.dict(sys.modules, {"bleak": bleak_mod, "bleak.exc": exc_mod}):
+        with mock.patch.dict(
+            sys.modules, {**_ISOLATED_OBJC_MODULES, **state["modules"]}
+        ):
             conn = tinytouch_ble.BleConsoleConnection(
                 "11111111-2222-3333-4444-555555555555",
                 timeout=timeout,
@@ -442,7 +457,9 @@ class BleConnectionTests(unittest.TestCase):
             return r_fd, w_fd
 
         with (
-            mock.patch.dict(sys.modules, {"bleak": bleak_mod, "bleak.exc": exc_mod}),
+            mock.patch.dict(
+                sys.modules, {**_ISOLATED_OBJC_MODULES, **state["modules"]}
+            ),
             mock.patch("os.pipe", side_effect=tracked_pipe),
         ):
             with self.assertRaises(tinytouch_ble.BleError):
@@ -458,11 +475,13 @@ class BleConnectionTests(unittest.TestCase):
     def test_write_timeout_raises_timeout_error(self):
         import tinytouch_ble
 
-        bleak_mod, exc_mod, _ = make_fake_bleak(
+        bleak_mod, exc_mod, state = make_fake_bleak(
             advertising_uuids=["11111111-2222-3333-4444-555555555555"],
             write_delay=0.3,
         )
-        with mock.patch.dict(sys.modules, {"bleak": bleak_mod, "bleak.exc": exc_mod}):
+        with mock.patch.dict(
+            sys.modules, {**_ISOLATED_OBJC_MODULES, **state["modules"]}
+        ):
             conn = tinytouch_ble.BleConsoleConnection(
                 "11111111-2222-3333-4444-555555555555",
                 write_timeout=0.05,
@@ -525,7 +544,10 @@ class BleConnectionTests(unittest.TestCase):
                 central_manager=manager,
                 serial_bytes=b"TT-AABBCCDDEEFF",
             )
-            with mock.patch.dict(sys.modules, {**state["modules"], "CoreBluetooth": fake_cb}):
+            with mock.patch.dict(
+                sys.modules,
+                {**_ISOLATED_OBJC_MODULES, **state["modules"], "CoreBluetooth": fake_cb},
+            ):
                 conn = tinytouch_ble.BleConsoleConnection(
                     "ble:TT-AABBCCDDEEFF", cache_path=cache_path
                 )
@@ -548,7 +570,10 @@ class BleConnectionTests(unittest.TestCase):
                 central_manager=bad_manager,
                 serial_bytes=b"TT-001122334455",
             )
-            with mock.patch.dict(sys.modules, {**bad_state["modules"], "CoreBluetooth": bad_cb}):
+            with mock.patch.dict(
+                sys.modules,
+                {**_ISOLATED_OBJC_MODULES, **bad_state["modules"], "CoreBluetooth": bad_cb},
+            ):
                 with self.assertRaisesRegex(tinytouch_ble.BleError, "does not match expected"):
                     tinytouch_ble.BleConsoleConnection(
                         "ble:TT-AABBCCDDEEFF", cache_path=cache_path
@@ -571,7 +596,10 @@ class BleConnectionTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             cache_path = Path(directory) / "ble-devices.json"
-            with mock.patch.dict(sys.modules, {**state["modules"], "CoreBluetooth": fake_cb}):
+            with mock.patch.dict(
+                sys.modules,
+                {**_ISOLATED_OBJC_MODULES, **state["modules"], "CoreBluetooth": fake_cb},
+            ):
                 conn = tinytouch_ble.BleConsoleConnection(
                     "ble:TT-AABBCCDDEEFF", cache_path=cache_path
                 )
@@ -602,7 +630,9 @@ class BleConnectionTests(unittest.TestCase):
 
         bleak_mod.BleakClient.write_gatt_char = blocking_write
 
-        with mock.patch.dict(sys.modules, {"bleak": bleak_mod, "bleak.exc": exc_mod}):
+        with mock.patch.dict(
+            sys.modules, {**_ISOLATED_OBJC_MODULES, **state["modules"]}
+        ):
             conn = tinytouch_ble.BleConsoleConnection(
                 "11111111-2222-3333-4444-555555555555",
                 write_timeout=2.0,
@@ -647,7 +677,9 @@ class BleConnectionTests(unittest.TestCase):
                 advertising_uuids=["11111111-2222-3333-4444-555555555555"],
                 connect_error=err,
             )
-            with mock.patch.dict(sys.modules, bad_state["modules"]):
+            with mock.patch.dict(
+                sys.modules, {**_ISOLATED_OBJC_MODULES, **bad_state["modules"]}
+            ):
                 with self.assertRaises(tinytouch_ble.BleUnavailableError):
                     tinytouch_ble.BleConsoleConnection("11111111-2222-3333-4444-555555555555")
 
@@ -656,7 +688,9 @@ class BleConnectionTests(unittest.TestCase):
             advertising_uuids=["11111111-2222-3333-4444-555555555555"],
             connect_error=not_avail_cls("Bluetooth is not authorized for this app"),
         )
-        with mock.patch.dict(sys.modules, perm_state["modules"]):
+        with mock.patch.dict(
+            sys.modules, {**_ISOLATED_OBJC_MODULES, **perm_state["modules"]}
+        ):
             with self.assertRaises(tinytouch_ble.BlePermissionError):
                 tinytouch_ble.BleConsoleConnection("11111111-2222-3333-4444-555555555555")
 
@@ -670,7 +704,10 @@ class BleConnectionTests(unittest.TestCase):
                 advertising_uuids=[],  # Forces cached attempt to raise BleakError not found
             )
             fake_cb_off, _ = make_fake_core_bluetooth(state=4)
-            with mock.patch.dict(sys.modules, {**stale_state["modules"], "CoreBluetooth": fake_cb_off}):
+            with mock.patch.dict(
+                sys.modules,
+                {**_ISOLATED_OBJC_MODULES, **stale_state["modules"], "CoreBluetooth": fake_cb_off},
+            ):
                 with self.assertRaisesRegex(tinytouch_ble.BleUnavailableError, "turned off"):
                     tinytouch_ble.BleConsoleConnection("ble:TT-AABBCCDDEEFF", cache_path=cache_path)
 
@@ -695,7 +732,7 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
             cache_path = Path(directory) / "ble-devices.json"
             with mock.patch.dict(
                 sys.modules,
-                {"CoreBluetooth": fake_cb, **bleak_state["modules"]},
+                {**_ISOLATED_OBJC_MODULES, **bleak_state["modules"], "CoreBluetooth": fake_cb},
             ):
                 devices = tinytouch_ble.discover_ble_devices(
                     active_scan=True, timeout=0.5, cache_path=cache_path
@@ -777,7 +814,7 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
             )
             with mock.patch.dict(
                 sys.modules,
-                {"CoreBluetooth": fake_cb, **bleak_state["modules"]},
+                {**_ISOLATED_OBJC_MODULES, **bleak_state["modules"], "CoreBluetooth": fake_cb},
             ):
                 devices = tinytouch_ble.discover_ble_devices(
                     active_scan=True, timeout=0.5, cache_path=cache_path
@@ -820,7 +857,9 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
 
             # PoweredOff -> BleUnavailableError with clear guidance.
             fake_cb_off, _ = make_fake_core_bluetooth(state=4)
-            with mock.patch.dict(sys.modules, {"CoreBluetooth": fake_cb_off}):
+            with mock.patch.dict(
+                sys.modules, {**_ISOLATED_OBJC_MODULES, "CoreBluetooth": fake_cb_off}
+            ):
                 with self.assertRaises(tinytouch_ble.BleUnavailableError) as off_ctx:
                     tinytouch_ble.discover_ble_devices(cache_path=cache_path)
                 self.assertIn("Bluetooth", str(off_ctx.exception))
@@ -828,7 +867,9 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
 
             # Unauthorized -> BlePermissionError pointing to System Settings -> Privacy & Security -> Bluetooth.
             fake_cb_denied, _ = make_fake_core_bluetooth(state=3)
-            with mock.patch.dict(sys.modules, {"CoreBluetooth": fake_cb_denied}):
+            with mock.patch.dict(
+                sys.modules, {**_ISOLATED_OBJC_MODULES, "CoreBluetooth": fake_cb_denied}
+            ):
                 with self.assertRaises(tinytouch_ble.BlePermissionError) as perm_ctx:
                     tinytouch_ble.discover_ble_devices(cache_path=cache_path)
                 self.assertIn(
@@ -859,7 +900,9 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
                 manager.delegate.ready_event.set()
 
         with (
-            mock.patch.dict(sys.modules, {"CoreBluetooth": fake_cb, "dispatch": None}),
+            mock.patch.dict(
+                sys.modules, {**_ISOLATED_OBJC_MODULES, "CoreBluetooth": fake_cb}
+            ),
             mock.patch.object(tinytouch_ble, "_get_cb_delegate_class", return_value=_FakeDelegateClass),
             mock.patch.object(tinytouch_ble, "_pump_runloop", side_effect=fake_pump),
         ):
