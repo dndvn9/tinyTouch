@@ -130,7 +130,19 @@ def _map_ble_error(exc: BaseException, context: str = "BLE operation failed") ->
         return exc
     message = str(exc)
     lowered = message.lower()
-    if any(token in lowered for token in ("unauthorized", "not authorized", "permission", "tcc")):
+    reason_name = getattr(getattr(exc, "reason", None), "name", "")
+    if (isinstance(reason_name, str) and reason_name.startswith("DENIED_")) or any(
+        token in lowered
+        for token in (
+            "unauthorized",
+            "not authorized",
+            "permission",
+            "tcc",
+            "denied by the user",
+            "access is denied",
+            "access is restricted",
+        )
+    ):
         return BlePermissionError(
             "Bluetooth access is denied for tinyTouch. "
             "Enable Bluetooth permission in System Settings → Privacy & Security → Bluetooth."
@@ -532,15 +544,18 @@ def _resolve_bleak_target(
         return ble_device
     if hasattr(cb_uuid, "details") and getattr(cb_uuid, "details", None) is not None:
         return cb_uuid
-    return _get_ble_loop().run(
-        _async_resolve_bleak_target(
-            str(cb_uuid),
-            name=name,
-            service_uuid=service_uuid,
-            ble_device=ble_device,
-        ),
-        timeout=timeout,
-    )
+    try:
+        return _get_ble_loop().run(
+            _async_resolve_bleak_target(
+                str(cb_uuid),
+                name=name,
+                service_uuid=service_uuid,
+                ble_device=ble_device,
+            ),
+            timeout=timeout,
+        )
+    except TimeoutError as exc:
+        raise BleUnavailableError("Timed out resolving tinyTouch over BLE.") from exc
 
 
 def _resolve_cache_path(cache_path: Path | None) -> Path:

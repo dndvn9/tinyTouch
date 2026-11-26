@@ -1236,6 +1236,8 @@ def foreground_session(port: str):
 
 
 def _translate_transport_error(port: str, exc: Exception, *, in_session: bool) -> Exception:
+    if isinstance(exc, ToolError):
+        return exc
     if "Device not configured" in str(exc):
         if in_session:
             return ToolError(
@@ -1246,6 +1248,11 @@ def _translate_transport_error(port: str, exc: Exception, *, in_session: bool) -
             "The tinyTouch USB serial port became unavailable when this command started. "
             "Please try again in a moment."
         )
+    if isinstance(exc, TimeoutError):
+        detail = f" ({exc})" if str(exc) else ""
+        if tinytouch_transport.is_ble_port(port):
+            return SerialTimeout(f"BLE communication with tinyTouch timed out{detail}.")
+        return SerialTimeout(f"Communication with tinyTouch timed out{detail}.")
     if tinytouch_transport.is_ble_port(port):
         import tinytouch_ble
 
@@ -2399,6 +2406,7 @@ def command_computers(args: argparse.Namespace) -> None:
 
 def command_factory_reset(args: argparse.Namespace) -> None:
     port = choose_port(args.port)
+    is_ble = tinytouch_transport.is_ble_port(port)
     with foreground_session(port):
         device = status(port)
         protocol6(device)
@@ -2411,16 +2419,31 @@ def command_factory_reset(args: argparse.Namespace) -> None:
         # Preserve those pairings rather than unpairing another smart card.
         unlock(port, reason="confirm the factory reset")
         serial_command(port, "RESET FACTORY", timeout=15)
-        cleared = status(port)
-        for key, expected in (("fingerprints", "0"), ("hosts", "0"), ("piv", "unconfigured")):
-            if key == "piv" and key not in cleared:
-                continue
-            if cleared.get(key) != expected:
-                raise ToolError(f"Factory reset verification failed. {key}={cleared.get(key)!r}.")
+        cleared: dict[str, str] | None = None
+        if is_ble:
+            import tinytouch_ble
+
+            try:
+                cleared = status(port)
+            except (ToolError, tinytouch_ble.BleError, TimeoutError):
+                # Clearing BLE bonds disconnects the peripheral ~200 ms after OK RESET FACTORY.
+                cleared = None
+        else:
+            cleared = status(port)
+        if cleared is not None:
+            for key, expected in (("fingerprints", "0"), ("hosts", "0"), ("piv", "unconfigured")):
+                if key == "piv" and key not in cleared:
+                    continue
+                if cleared.get(key) != expected:
+                    raise ToolError(f"Factory reset verification failed. {key}={cleared.get(key)!r}.")
         # Keep the saved service and Mac pairings if approval or reset fails.
         remove_helper()
     keychain_delete(PAIRING_SERVICE, account)
     keychain_delete(PASSWORD_SERVICE, account)
+    if is_ble:
+        import tinytouch_ble
+
+        tinytouch_ble.forget_ble_device(account)
     suffix = " macOS smart-card pairings were preserved." if paired_identities else ""
     say("Factory reset complete." + suffix)
 
@@ -2594,8 +2617,12 @@ def update_release(version: str | None = None) -> tuple[str, dict]:
 
 def package_test() -> None:
     """Check bundled imports and report the executable architecture."""
+    import bleak  # type: ignore  # noqa: F401
+    import bleak.backends.corebluetooth  # type: ignore  # noqa: F401
     import certifi  # noqa: F401
     import serial  # type: ignore  # noqa: F401
+    import tinytouch_ble  # noqa: F401
+    import tinytouch_transport  # noqa: F401
     from tinytouch_ports import comports
     comports()
     say(f"package ok ({platform.machine()})")

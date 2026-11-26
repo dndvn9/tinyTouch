@@ -145,7 +145,7 @@ jobs:
           python -m pip install --no-build-isolation --require-hashes \
             -r macos/requirements-release.txt
           python -m unittest discover -s tests -v
-          python -m py_compile macos/cli.py macos/tinytouch_helper.py release/*.py
+          python -m py_compile macos/cli.py macos/tinytouch_helper.py macos/tinytouch_ble.py macos/tinytouch_transport.py release/*.py
           zsh -n release/build-standalone-macos.sh
       - name: Build macOS executable
         env:

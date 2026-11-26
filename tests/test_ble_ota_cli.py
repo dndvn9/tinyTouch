@@ -752,6 +752,138 @@ class BleCliTests(unittest.TestCase):
         self.assertIn("BLE", summary_output.getvalue())
         self.assertIn("Connected", summary_output.getvalue())
 
+    def test_serial_command_translates_ble_timeout_error_to_serial_timeout(self) -> None:
+        class WriteTimeoutTransport(FakeTransportConnection):
+            def write(self, payload: bytes) -> int:
+                command = payload.decode("ascii").strip()
+                if command == "STATUS":
+                    raise TimeoutError("BLE operation timed out.")
+                return super().write(payload)
+
+        def responder(command: str):
+            if command == "PING":
+                return "PONG 6"
+            raise AssertionError(f"Unexpected command: {command}")
+
+        # Outside active foreground session.
+        with (
+            mock.patch.object(cli, "foreground_helper"),
+            mock.patch.object(
+                tinytouch_transport,
+                "open_transport",
+                side_effect=lambda p, **_kw: WriteTimeoutTransport(p, responder),
+            ),
+        ):
+            with self.assertRaises(cli.SerialTimeout) as ctx:
+                cli.serial_command(BLE_PORT, "STATUS", timeout=1)
+        self.assertIsInstance(ctx.exception, cli.ToolError)
+        self.assertIn("timed out", str(ctx.exception).lower())
+
+        # Inside active foreground session.
+        with (
+            mock.patch.object(cli, "foreground_helper"),
+            mock.patch.object(
+                tinytouch_transport,
+                "open_transport",
+                side_effect=lambda p, **_kw: WriteTimeoutTransport(p, responder),
+            ),
+            cli.foreground_session(BLE_PORT),
+        ):
+            with self.assertRaises(cli.SerialTimeout) as in_ctx:
+                cli.serial_command(BLE_PORT, "STATUS", timeout=1)
+        self.assertIsInstance(in_ctx.exception, cli.ToolError)
+        self.assertIn("timed out", str(in_ctx.exception).lower())
+
+    def test_command_factory_reset_over_ble_completes_cleanup_after_bond_disconnect(self) -> None:
+        for post_reset_exc in (
+            tinytouch_ble.BleError("BLE device disconnected."),
+            TimeoutError("BLE operation timed out."),
+        ):
+            with self.subTest(post_reset_exc=type(post_reset_exc).__name__):
+                state = {"reset_done": False, "commands": []}
+
+                def responder(command: str):
+                    state["commands"].append(command)
+                    if command == "PING":
+                        return "PONG 6"
+                    if command == "STATUS":
+                        if state["reset_done"]:
+                            raise post_reset_exc
+                        return (
+                            "OK STATUS protocol=6 firmware=0.1.36 mode=ble "
+                            "sensor=ready fingerprints=1 hosts=1 piv=unconfigured"
+                        )
+                    if command == "AUTH":
+                        return "OK AUTH"
+                    if command == "RESET FACTORY":
+                        state["reset_done"] = True
+                        return "OK RESET FACTORY"
+                    raise AssertionError(f"Unexpected command: {command}")
+
+                output = io.StringIO()
+                args = cli.parser().parse_args(["factory-reset", "--port", BLE_PORT])
+                with (
+                    contextlib.redirect_stdout(output),
+                    mock.patch.object(cli, "foreground_helper"),
+                    mock.patch.object(
+                        tinytouch_transport,
+                        "open_transport",
+                        side_effect=lambda p, **_kw: FakeTransportConnection(p, responder),
+                    ),
+                    mock.patch.object(cli, "ask", return_value="y"),
+                    mock.patch.object(cli, "paired_piv_identities", return_value=[]),
+                    mock.patch.object(cli, "remove_helper") as remove_mock,
+                    mock.patch.object(cli, "keychain_delete") as keychain_mock,
+                    mock.patch.object(tinytouch_ble, "forget_ble_device") as forget_mock,
+                ):
+                    args.func(args)
+
+                self.assertEqual(
+                    state["commands"][:4],
+                    ["PING", "STATUS", "AUTH", "RESET FACTORY"],
+                )
+                remove_mock.assert_called_once_with()
+                keychain_mock.assert_has_calls(
+                    [
+                        mock.call(cli.PAIRING_SERVICE, DEVICE_ID),
+                        mock.call(cli.PASSWORD_SERVICE, DEVICE_ID),
+                    ]
+                )
+                forget_mock.assert_called_once_with(DEVICE_ID)
+                self.assertIn("Factory reset complete.", output.getvalue())
+
+        # If firmware rejects RESET FACTORY over BLE, local cleanup must NOT run.
+        def failing_responder(command: str):
+            if command == "PING":
+                return "PONG 6"
+            if command == "STATUS":
+                return "OK STATUS protocol=6 firmware=0.1.36 mode=ble sensor=ready fingerprints=1"
+            if command == "AUTH":
+                return "OK AUTH"
+            if command == "RESET FACTORY":
+                return "ERR RESET FACTORY"
+            raise AssertionError(f"Unexpected command: {command}")
+
+        fail_args = cli.parser().parse_args(["factory-reset", "--port", BLE_PORT])
+        with (
+            mock.patch.object(cli, "foreground_helper"),
+            mock.patch.object(
+                tinytouch_transport,
+                "open_transport",
+                side_effect=lambda p, **_kw: FakeTransportConnection(p, failing_responder),
+            ),
+            mock.patch.object(cli, "ask", return_value="y"),
+            mock.patch.object(cli, "paired_piv_identities", return_value=[]),
+            mock.patch.object(cli, "remove_helper") as remove_mock,
+            mock.patch.object(cli, "keychain_delete") as keychain_mock,
+            mock.patch.object(tinytouch_ble, "forget_ble_device") as forget_mock,
+            self.assertRaises(cli.ToolError),
+        ):
+            fail_args.func(fail_args)
+        remove_mock.assert_not_called()
+        keychain_mock.assert_not_called()
+        forget_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

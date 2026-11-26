@@ -143,7 +143,16 @@ def make_fake_bleak(
         pass
 
     class BleakBluetoothNotAvailableError(BleakError):
-        pass
+        def __init__(self, msg: str, reason: object = None) -> None:
+            if reason is None:
+                super().__init__(msg)
+            else:
+                super().__init__(msg, reason)
+            self._reason = reason
+
+        @property
+        def reason(self) -> object:
+            return self._reason
 
     class BLEDevice:
         def __init__(self, address: str, name: str | None = None, details: object = None):
@@ -710,6 +719,88 @@ class BleConnectionTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(tinytouch_ble.BleUnavailableError, "turned off"):
                     tinytouch_ble.BleConsoleConnection("ble:TT-AABBCCDDEEFF", cache_path=cache_path)
+
+    def test_bleak_tcc_denial_reasons_map_to_ble_permission_error(self):
+        import tinytouch_ble
+
+        _, exc_mod, _ = make_fake_bleak()
+        not_avail_cls = exc_mod.BleakBluetoothNotAvailableError
+        denial_cases = [
+            not_avail_cls(
+                "Bluetooth access is denied by the user for the current application. Check macOS privacy settings.",
+                types.SimpleNamespace(name="DENIED_BY_USER"),
+            ),
+            not_avail_cls(
+                "Bluetooth access is restricted for the current application, e.g. by parental controls. Ask the admin to remove this restriction.",
+                types.SimpleNamespace(name="DENIED_BY_SYSTEM"),
+            ),
+            not_avail_cls(
+                "Bluetooth unavailable",
+                types.SimpleNamespace(name="DENIED_BY_UNKNOWN"),
+            ),
+            not_avail_cls("Bluetooth access is denied by the user for the current application."),
+            not_avail_cls("Bluetooth access is restricted for the current application."),
+        ]
+        try:
+            import bleak.exc as real_bleak_exc
+        except ImportError:
+            real_bleak_exc = None
+        if real_bleak_exc is not None:
+            denial_cases.extend(
+                [
+                    real_bleak_exc.BleakBluetoothNotAvailableError(
+                        "Bluetooth access is denied by the user for the current application. Check macOS privacy settings.",
+                        real_bleak_exc.BleakBluetoothNotAvailableReason.DENIED_BY_USER,
+                    ),
+                    real_bleak_exc.BleakBluetoothNotAvailableError(
+                        "Bluetooth access is restricted for the current application, e.g. by parental controls. Ask the admin to remove this restriction.",
+                        real_bleak_exc.BleakBluetoothNotAvailableReason.DENIED_BY_SYSTEM,
+                    ),
+                ]
+            )
+
+        for err in denial_cases:
+            with self.subTest(err=repr(err)):
+                mapped = tinytouch_ble._map_ble_error(err, "BLE scan failed")
+                self.assertIsInstance(mapped, tinytouch_ble.BlePermissionError)
+                self.assertNotIsInstance(mapped, tinytouch_ble.BleUnavailableError)
+
+                _, _, bad_state = make_fake_bleak(
+                    advertising_uuids=["11111111-2222-3333-4444-555555555555"],
+                    connect_error=err,
+                )
+                with mock.patch.dict(
+                    sys.modules, {**_ISOLATED_OBJC_MODULES, **bad_state["modules"]}
+                ):
+                    with self.assertRaises(tinytouch_ble.BlePermissionError):
+                        tinytouch_ble.BleConsoleConnection(
+                            "11111111-2222-3333-4444-555555555555"
+                        )
+
+        powered_off = not_avail_cls(
+            "Bluetooth device is turned off",
+            types.SimpleNamespace(name="POWERED_OFF"),
+        )
+        self.assertIsInstance(
+            tinytouch_ble._map_ble_error(powered_off, "BLE scan failed"),
+            tinytouch_ble.BleUnavailableError,
+        )
+
+    def test_resolve_bleak_target_timeout_raises_ble_unavailable_error(self):
+        import tinytouch_ble
+
+        fake_loop = mock.Mock()
+
+        def timeout_run(coro, timeout=None):
+            coro.close()
+            raise TimeoutError("BLE operation timed out.")
+
+        fake_loop.run.side_effect = timeout_run
+        with mock.patch.object(tinytouch_ble, "_get_ble_loop", return_value=fake_loop):
+            with self.assertRaises(tinytouch_ble.BleUnavailableError):
+                tinytouch_ble._resolve_bleak_target(
+                    "11111111-2222-3333-4444-555555555555", timeout=0.05
+                )
 
 
 class BleDiscoveryAndErrorTests(unittest.TestCase):
