@@ -52,6 +52,8 @@ PASSWORD_SERVICE = "tinyTouch"
 CURRENT_PROTOCOL = 6
 OTA_CHUNK_SIZE = 3072
 OTA_WRITE_WINDOW = 8
+BLE_OTA_CHUNK_SIZE = 768
+BLE_OTA_WRITE_WINDOW = 1
 RELEASE_DOWNLOAD_URL = "https://github.com/ZimengXiong/tinyTouch/releases/download"
 LATEST_RELEASE_URL = "https://github.com/ZimengXiong/tinyTouch/releases/latest/download"
 FACTORY_FLASH_URL = "https://docs.tinytouch.dev/flash"
@@ -67,6 +69,7 @@ from tinytouch_runtime import (  # type: ignore  # noqa: E402
     atomic_write_json,
 )
 from tinytouch_menu import select_menu, supports_arrows  # type: ignore  # noqa: E402
+import tinytouch_transport  # type: ignore  # noqa: E402
 
 HELPER_SUSPEND = SUPPORT_DIR / "helper-suspend"
 HELPER_SUSPEND_ACK = SUPPORT_DIR / "helper-suspend-ack"
@@ -106,11 +109,13 @@ LED_EFFECTS = {"breathe": 1, "flash": 2, "steady": 3, "fade-in": 5, "fade-out": 
 MODE_OPTIONS = (
     ("hid", "HID — types your password; works with most apps"),
     ("piv", "PIV — smart card; PIN login for supported Mac prompts"),
+    ("ble", "BLE — wireless Bluetooth Low Energy password entry"),
 )
 COMMAND_TITLES = {
     "menu": "tinyTouch",
     "setup": "Setup",
     "mode": "Mode",
+    "ble": "Bluetooth Low Energy",
     "piv-touch": "Touch-activated PIV",
     "led": "Lighting",
     "config": "Settings",
@@ -131,7 +136,7 @@ COMMAND_TITLES = {
     "keys": "PIV identity",
     "pair": "PIV pairing",
     "hid-smoke": "HID helper test",
-    "ports": "USB serial devices",
+    "ports": "Devices",
     "help": "Command help",
 }
 
@@ -169,7 +174,7 @@ PIV_DELAY_SETTINGS = {"piv_delay_ms", "piv_wake_delay_ms"}
 
 # One catalog drives validation, command help, current values and menu prompts.
 SETTINGS = {
-    "mode": SettingSpec("MODE", "Device mode", "Select HID password entry or PIV smart card authentication. Reconnect the device after changing the mode.", "piv", choices={"piv": 0, "hid": 1}),
+    "mode": SettingSpec("MODE", "Device mode", "Select HID, PIV, or BLE authentication. Reconnect or power-cycle the device after changing the mode.", "piv", choices={"piv": 0, "hid": 1, "ble": 2}),
     "led": SettingSpec("LED", "Sensor lighting", "Enable all sensor lighting, disable it, or show authentication results only.", "on", choices={"off": 0, "on": 1, "only-auth": 2}),
     "piv_touch": SettingSpec("PIV_TOUCH", "Touch-activated PIV", "Present the smart card on a fingerprint match. Reconnect after changing this setting.", "off", choices={"off": 0, "on": 1}),
     "piv_wake_delay_ms": SettingSpec("PIV_WAKE_DELAY", "PIV wake delay (ms)", "Delay between waking the display and presenting the smart card.", "700", 0, 5000),
@@ -559,32 +564,44 @@ def ask(prompt: str) -> str:
 
 
 def choose_mode(value: str | None) -> str:
-    if value in {"hid", "piv"}:
+    if value in {"hid", "piv", "ble"}:
         return value
     say("Device mode:")
     for _mode, description in MODE_OPTIONS:
         say(f"  {description}")
-    answer = ask("Mode [h/p]: ").lower()
+    answer = ask("Mode [h/p/b]: ").lower()
     if answer in {"h", "hid"}:
         return "hid"
     if answer in {"p", "piv"}:
         return "piv"
-    raise ToolError("Select HID or PIV.")
+    if answer in {"b", "ble"}:
+        return "ble"
+    raise ToolError("Select HID, PIV, or BLE.")
 
 
 def detect_ports() -> list[str]:
     return sorted(str(path) for path in Path("/dev").glob("cu.*") if "usb" in path.name.lower() or "TT-" in path.name)
 
 
-def choose_port(explicit: str | None) -> str:
-    if explicit:
-        return explicit
-    ports = detect_ports()
-    if len(ports) == 1:
-        return ports[0]
-    if not ports:
-        raise ToolError("No tinyTouch USB serial device is connected. Connect tinyTouch with a USB cable that supports data. Run 'tinytouch ports' to list devices. Use --port PATH to select a device.")
-    say("More than one USB serial device is connected:")
+def detect_ble_ports(*, active_scan: bool = True) -> list[str]:
+    import tinytouch_ble  # lazy import so BLE modules never load on cold startup
+
+    try:
+        endpoints = tinytouch_transport.list_endpoints(
+            include_ble=True,
+            active_ble_scan=active_scan,
+        )
+    except (tinytouch_ble.BleError, OSError):
+        return []
+    return [
+        endpoint.port
+        for endpoint in endpoints
+        if endpoint.transport == "ble" or tinytouch_transport.is_ble_port(endpoint.port)
+    ]
+
+
+def _select_port_from_list(ports: list[str], *, header: str, error_message: str) -> str:
+    say(header)
     for index, port in enumerate(ports, 1):
         say(f"  {index}. {port}")
     answer = ask("Select a device number: ")
@@ -594,11 +611,41 @@ def choose_port(explicit: str | None) -> str:
             raise ValueError()
         return ports[index - 1]
     except (ValueError, IndexError) as exc:
-        raise ToolError("Select one of the connected USB serial devices.") from exc
+        raise ToolError(error_message) from exc
+
+
+def choose_port(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    ports = detect_ports()
+    if len(ports) == 1:
+        return ports[0]
+    if ports:
+        return _select_port_from_list(
+            ports,
+            header="More than one USB serial device is connected:",
+            error_message="Select one of the connected USB serial devices.",
+        )
+    ble_ports = detect_ble_ports()
+    if len(ble_ports) == 1:
+        return ble_ports[0]
+    if ble_ports:
+        return _select_port_from_list(
+            ble_ports,
+            header="More than one tinyTouch BLE device is available:",
+            error_message="Select one of the available tinyTouch BLE devices.",
+        )
+    raise ToolError(
+        "No tinyTouch USB serial or BLE device is connected. "
+        "Connect tinyTouch with a USB cable that supports data or pair over Bluetooth. "
+        "Run 'tinytouch ports' to list devices. Use --port PATH to select a device."
+    )
 
 
 def current_port(port: str) -> str:
     """Use the current macOS CDC node after the device re-enumerates."""
+    if tinytouch_transport.is_ble_port(port):
+        return port
     return port if Path(port).exists() else choose_port(None)
 
 
@@ -620,6 +667,54 @@ def wait_for_reconnect(port: str, timeout: float = 120.0) -> str:
     raise ToolError("Timed out waiting for tinyTouch to disconnect and reconnect.")
 
 
+def wait_for_ble_discovery(
+    device_id: str | None = None, timeout: float = 120.0
+) -> str:
+    """Wait for a tinyTouch BLE endpoint to appear via Bluetooth discovery."""
+    expected = device_id.upper() if device_id else None
+    deadline = time.monotonic() + timeout
+    while True:
+        ble_ports = detect_ble_ports()
+        if expected is not None:
+            for candidate in ble_ports:
+                try:
+                    if tinytouch_transport.ble_device_id_from_port(candidate) == expected:
+                        return candidate
+                except ValueError:
+                    if candidate == f"ble:{expected}":
+                        return candidate
+        elif len(ble_ports) == 1:
+            return ble_ports[0]
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+    raise ToolError("Timed out waiting to discover tinyTouch over Bluetooth.")
+
+
+def wait_for_ble_reconnect(port: str, timeout: float = 30.0) -> dict[str, str]:
+    """Wait for tinyTouch to reboot and respond to STATUS over BLE."""
+    import tinytouch_ble
+
+    deadline = time.monotonic() + timeout
+    time.sleep(min(2.0, max(0.0, timeout)))
+    last_error: Exception | None = None
+    while True:
+        try:
+            return status(port)
+        except (ToolError, tinytouch_ble.BleError, TimeoutError, OSError) as exc:
+            if isinstance(exc, tinytouch_ble.BlePermissionError) or isinstance(
+                getattr(exc, "__cause__", None), tinytouch_ble.BlePermissionError
+            ):
+                raise ToolError(str(exc)) from exc
+            last_error = exc
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+    raise ToolError(
+        f"Timed out waiting for tinyTouch to reconnect over BLE after reboot: {last_error}"
+    )
+
+
 def is_terminal(command: str, line: str) -> bool:
     words = command.split()
     verb = words[0]
@@ -632,8 +727,8 @@ def is_terminal(command: str, line: str) -> bool:
         return False
     if fields[1] == verb:
         return True
-    # Protocol 6 groups live writes under SET, HOST, FINGER, RESET, OTA, and LED.
-    grouped = {"SET", "HOST", "FINGER", "RESET", "OTA", "LED"}
+    # Protocol 6 groups live writes under SET, HOST, FINGER, RESET, OTA, LED, and BLE.
+    grouped = {"SET", "HOST", "FINGER", "RESET", "OTA", "LED", "BLE"}
     return len(words) > 1 and verb in grouped and fields[1] == words[1]
 
 
@@ -1015,6 +1110,15 @@ def exchange_serial(
 def active_session_port(port: str) -> str:
     """Require nested commands to use the device owned by the outer session."""
     active_port = _active_serial.port
+    if tinytouch_transport.is_ble_port(port) and tinytouch_transport.is_ble_port(active_port):
+        try:
+            if (
+                tinytouch_transport.ble_device_id_from_port(port)
+                == tinytouch_transport.ble_device_id_from_port(active_port)
+            ):
+                return active_port
+        except ValueError:
+            pass
     if port != active_port and current_port(port) != active_port:
         raise ToolError("A foreground session is already using another device.")
     return active_port
@@ -1060,15 +1164,21 @@ def foreground_helper():
 
 @contextmanager
 def foreground_session(port: str):
-    """Open one verified CDC session for a foreground device operation."""
+    """Open one verified CDC or BLE session for a foreground device operation."""
     global _active_serial
     if _active_serial is not None:
         yield active_session_port(port)
         return
-    try:
-        import serial  # type: ignore
-    except ImportError as exc:
-        raise ToolError("The pyserial package is required. Run setup again.") from exc
+    is_ble = tinytouch_transport.is_ble_port(port)
+    serial = None
+    ble_mod = None
+    if is_ble:
+        import tinytouch_ble as ble_mod
+    else:
+        try:
+            import serial  # type: ignore
+        except ImportError as exc:
+            raise ToolError("The pyserial package is required. Run setup again.") from exc
     device = None
     with foreground_helper():
         try:
@@ -1077,8 +1187,13 @@ def foreground_session(port: str):
             while time.monotonic() < deadline:
                 try:
                     port = current_port(port)
-                    device = serial.Serial(port, 115200, timeout=0.25, write_timeout=2)
-                    time.sleep(0.2)
+                    if is_ble:
+                        device = tinytouch_transport.open_transport(
+                            port, timeout=0.5, write_timeout=5.0
+                        )
+                    else:
+                        device = serial.Serial(port, 115200, timeout=0.25, write_timeout=2)
+                        time.sleep(0.2)
                     device.reset_input_buffer()
                     exchange_serial(device, "PING", timeout=3)
                     break
@@ -1087,6 +1202,22 @@ def foreground_session(port: str):
                     if device is not None:
                         device.close()
                         device = None
+                    if is_ble and ble_mod is not None:
+                        if isinstance(exc, ble_mod.BlePermissionError) or (
+                            isinstance(exc, ble_mod.BleUnavailableError)
+                            and any(
+                                token in str(exc).lower()
+                                for token in (
+                                    "turned off",
+                                    "powered off",
+                                    "not powered on",
+                                    "unsupported",
+                                    "bleak",
+                                    "corebluetooth",
+                                )
+                            )
+                        ):
+                            raise ToolError(str(exc)) from exc
                     time.sleep(0.25)
             if device is None:
                 if "Device not configured" in str(last_error):
@@ -1102,6 +1233,25 @@ def foreground_session(port: str):
             _active_serial = None
             if device is not None:
                 device.close()
+
+
+def _translate_transport_error(port: str, exc: Exception, *, in_session: bool) -> Exception:
+    if "Device not configured" in str(exc):
+        if in_session:
+            return ToolError(
+                "The tinyTouch USB serial port reconnected during this command. "
+                "No incomplete configuration was saved. Wait two seconds and run the command again."
+            )
+        return ToolError(
+            "The tinyTouch USB serial port became unavailable when this command started. "
+            "Please try again in a moment."
+        )
+    if tinytouch_transport.is_ble_port(port):
+        import tinytouch_ble
+
+        if isinstance(exc, tinytouch_ble.BleError):
+            return ToolError(f"BLE communication with tinyTouch failed: {exc}")
+    return exc
 
 
 def serial_command(
@@ -1121,10 +1271,9 @@ def serial_command(
                 wait_message=wait_message, event_handler=event_handler,
             )
         except Exception as exc:
-            if "Device not configured" in str(exc):
-                raise ToolError(
-                    "The tinyTouch USB serial port reconnected during this command. No incomplete configuration was saved. Wait two seconds and run the command again."
-                ) from exc
+            translated = _translate_transport_error(port, exc, in_session=True)
+            if translated is not exc:
+                raise translated from exc
             raise
     try:
         with foreground_session(port):
@@ -1134,10 +1283,9 @@ def serial_command(
                 wait_message=wait_message, event_handler=event_handler,
             )
     except Exception as exc:
-        if "Device not configured" in str(exc):
-            raise ToolError(
-                "The tinyTouch USB serial port became unavailable when this command started. Please try again in a moment."
-            ) from exc
+        translated = _translate_transport_error(port, exc, in_session=False)
+        if translated is not exc:
+            raise translated from exc
         raise
 
 
@@ -1231,6 +1379,11 @@ def device_account(port: str) -> str:
     override = os.environ.get("TINYTOUCH_DEVICE_ACCOUNT")
     if override:
         return override
+    if tinytouch_transport.is_ble_port(port):
+        try:
+            return tinytouch_transport.ble_device_id_from_port(port)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
     try:
         from tinytouch_ports import comports
     except ImportError as exc:
@@ -1753,6 +1906,30 @@ def enroll(port: str, skip: bool) -> None:
     enroll_finger(port, current, 1)
 
 
+def _wait_for_ble_mode_transition(
+    expected_account: str | None, *, recovery_command: str
+) -> str:
+    notify(
+        "tinyTouch mode changed",
+        "Power-cycle tinyTouch and connect it in System Settings → Bluetooth.",
+    )
+    say("BLE mode was selected.")
+    say("")
+    say(
+        "Disconnect tinyTouch from USB if connected, power-cycle tinyTouch, "
+        "and pair/connect 'tinyTouch' in System Settings → Bluetooth."
+    )
+    say("Waiting for tinyTouch to become available over Bluetooth.")
+    try:
+        return wait_for_ble_discovery(expected_account)
+    except ToolError as exc:
+        raise ToolError(
+            f"BLE mode was selected, but setup did not finish. {exc} "
+            "Power-cycle tinyTouch, connect it in System Settings → Bluetooth, "
+            f"then run '{recovery_command}' again."
+        ) from exc
+
+
 def command_setup(args: argparse.Namespace) -> None:
     require_macos()
     mode = choose_mode(args.mode)
@@ -1805,6 +1982,13 @@ def command_setup(args: argparse.Namespace) -> None:
                 )
                 serial_command(port, f"SET MODE {mode.upper()}", timeout=4)
                 mode_changed = True
+            elif mode == "ble" and not hid_configured:
+                expected_account = device_account(port)
+                if device.get("pair_wrap") == "1" and device.get("fingerprints") == "0":
+                    enroll(port, args.skip_enroll)
+                unlock(port, reason="configure BLE mode")
+                configure_hid(port, device)
+                hid_configured = True
             elif mode == "piv" and device.get("piv") != "ready":
                 say("")
                 say("Setting up PIV certificates. This can take up to 30 seconds.")
@@ -1823,18 +2007,26 @@ def command_setup(args: argparse.Namespace) -> None:
                 sensor_ready(device)
         if piv_already_complete or not mode_changed:
             break
-        notify(
-            "tinyTouch mode changed",
-            "Reconnect tinyTouch to apply the new device mode.",
-        )
-        say(f"Unplug and reconnect tinyTouch to use {mode.upper()} mode.")
-        try:
-            port = wait_for_reconnect(port)
-        except ToolError as exc:
-            raise ToolError(
-                f"{mode.upper()} mode was selected, but setup did not finish. {exc} "
-                f"Unplug and reconnect tinyTouch, then run 'tinytouch setup --mode {mode}' again."
-            ) from exc
+        if mode == "ble":
+            port = _wait_for_ble_mode_transition(
+                expected_account, recovery_command="tinytouch setup --mode ble"
+            )
+        else:
+            notify(
+                "tinyTouch mode changed",
+                "Reconnect tinyTouch to apply the new device mode.",
+            )
+            if tinytouch_transport.is_ble_port(port):
+                say(f"Connect tinyTouch with a USB cable to use {mode.upper()} mode.")
+            else:
+                say(f"Unplug and reconnect tinyTouch to use {mode.upper()} mode.")
+            try:
+                port = wait_for_reconnect(port)
+            except ToolError as exc:
+                raise ToolError(
+                    f"{mode.upper()} mode was selected, but setup did not finish. {exc} "
+                    f"Unplug and reconnect tinyTouch, then run 'tinytouch setup --mode {mode}' again."
+                ) from exc
         reconnected = True
     if piv_already_complete:
         # The foreground session has released the serial port.
@@ -1858,11 +2050,11 @@ def command_setup(args: argparse.Namespace) -> None:
         raise ToolError(f"Setup is incomplete. The device did not remain in {mode.upper()} mode. Run 'tinytouch setup --mode {mode}' again.")
     if mode == "piv" and device.get("piv") != "ready":
         raise ToolError("PIV setup is incomplete. The identity is not ready.")
-    if mode == "hid":
+    if mode in {"hid", "ble"}:
         verify_hid_host(port, device)
         install_helper()
         if not helper_loaded():
-            raise ToolError("HID setup is incomplete. The helper is not loaded.")
+            raise ToolError(f"{mode.upper()} setup is incomplete. The helper is not loaded.")
     if mode == "piv" and not args.no_pair:
         pair_args = argparse.Namespace(**vars(args))
         pair_args.port = port
@@ -1886,38 +2078,49 @@ def command_mode(args: argparse.Namespace) -> None:
         device = status(port)
         protocol6(device)
         account = device_account(port)
-        if args.mode == "hid":
+        if args.mode in {"hid", "ble"}:
             try:
                 verify_hid_host(port, device, account)
             except HidSetupIncompleteError as exc:
                 say(f"HID password typing needs setup on this Mac. {exc}")
         unlock(port, reason=f"switch to {args.mode.upper()} mode")
         serial_command(port, f"SET MODE {args.mode.upper()}", timeout=4)
-    notify("tinyTouch mode changed", "Reconnect tinyTouch to apply the new device mode.")
-    say(f"{args.mode.upper()} mode was selected.")
-    say("")
-    say("Unplug and reconnect tinyTouch to apply the new device mode.")
-    say("Waiting for the device to disconnect from USB.")
-    try:
-        reconnected_port = wait_for_reconnect(port)
-    except ToolError as exc:
-        recovery = "tinytouch setup --mode hid" if args.mode == "hid" else "tinytouch mode piv"
-        raise ToolError(
-            f"{args.mode.upper()} mode was selected, but reconnect did not finish. {exc} "
-            f"Unplug and reconnect tinyTouch, then run '{recovery}' again."
-        ) from exc
+    if args.mode == "ble":
+        reconnected_port = _wait_for_ble_mode_transition(
+            account, recovery_command="tinytouch setup --mode ble"
+        )
+    else:
+        notify("tinyTouch mode changed", "Reconnect tinyTouch to apply the new device mode.")
+        say(f"{args.mode.upper()} mode was selected.")
+        say("")
+        if tinytouch_transport.is_ble_port(port):
+            say("Connect tinyTouch with a USB cable to apply the new device mode.")
+        else:
+            say("Unplug and reconnect tinyTouch to apply the new device mode.")
+            say("Waiting for the device to disconnect from USB.")
+        try:
+            reconnected_port = wait_for_reconnect(port)
+        except ToolError as exc:
+            recovery = "tinytouch setup --mode hid" if args.mode == "hid" else "tinytouch mode piv"
+            raise ToolError(
+                f"{args.mode.upper()} mode was selected, but reconnect did not finish. {exc} "
+                f"Unplug and reconnect tinyTouch, then run '{recovery}' again."
+            ) from exc
     with foreground_session(reconnected_port) as connected_port:
         if isinstance(connected_port, str):
             reconnected_port = connected_port
         if device_account(reconnected_port) != account:
             raise ToolError("A different device reconnected. Connect the original tinyTouch and run the mode command again.")
         device = fresh_status(reconnected_port, {"mode": args.mode.lower()})
-        if args.mode == "hid":
+        if args.mode in {"hid", "ble"}:
             verify_hid_host(reconnected_port, device, account)
-    if args.mode == "hid":
+    if args.mode in {"hid", "ble"}:
         install_helper()
         if not helper_loaded():
-            raise ToolError("HID mode was selected, but the helper is not loaded. Run 'tinytouch setup --mode hid'.")
+            raise ToolError(
+                f"{args.mode.upper()} mode was selected, but the helper is not loaded. "
+                f"Run 'tinytouch setup --mode {args.mode}'."
+            )
     else:
         install_piv_screen_helper()
     say(f"{args.mode.upper()} mode is active.")
@@ -2231,6 +2434,9 @@ def response_next(lines: list[str], verb: str) -> int:
 
 
 def stage_ota(port: str, image: bytes, digest: str) -> None:
+    ble = tinytouch_transport.is_ble_port(port)
+    chunk_size = BLE_OTA_CHUNK_SIZE if ble else OTA_CHUNK_SIZE
+    window = BLE_OTA_WRITE_WINDOW if ble else OTA_WRITE_WINDOW
     with foreground_session(port) as session_port:
         # Clear an incomplete upload from an interrupted client. Committed
         # firmware remains in its separate OTA slot.
@@ -2249,17 +2455,18 @@ def stage_ota(port: str, image: bytes, digest: str) -> None:
         device = _active_serial
         previous_write_timeout = device.write_timeout
         device.write_timeout = 5
+        staged = False
         try:
             lines = serial_exchange(device, f"OTA BEGIN {token} {len(image)} {digest}")
             offset = response_next(lines, "OTA")
             say("Uploading firmware: 0%")
             next_progress = 10
-            starts = list(range(offset, len(image), OTA_CHUNK_SIZE))
-            for index in range(0, len(starts), OTA_WRITE_WINDOW):
+            starts = list(range(offset, len(image), chunk_size))
+            for index in range(0, len(starts), window):
                 commands = []
-                for start in starts[index:index + OTA_WRITE_WINDOW]:
+                for start in starts[index:index + window]:
                     payload = base64.b64encode(
-                        image[start:start + OTA_CHUNK_SIZE]
+                        image[start:start + chunk_size]
                     ).decode()
                     command = f"OTA WRITE {token} {start} {payload}"
                     device.write((command + "\n").encode("ascii"))
@@ -2273,17 +2480,22 @@ def stage_ota(port: str, image: bytes, digest: str) -> None:
                     next_progress = progress + 10
             say("Verifying firmware...")
             commit = serial_exchange(device, f"OTA COMMIT {token}", timeout=10)
+            line = next((item for item in commit if item.startswith("OK OTA STAGED")), "")
+            if "power_cycle=required" not in line:
+                raise ToolError("The firmware did not confirm that the OTA slot was staged safely.")
+            staged = True
         except BaseException:
-            try:
-                serial_exchange(device, f"OTA ABORT {token}", timeout=2)
-            except Exception:
-                pass
+            if not staged:
+                try:
+                    serial_exchange(device, f"OTA ABORT {token}", timeout=2)
+                except Exception:
+                    pass
             raise
         finally:
             device.write_timeout = previous_write_timeout
-    line = next((item for item in commit if item.startswith("OK OTA STAGED")), "")
-    if "power_cycle=required" not in line:
-        raise ToolError("The firmware did not confirm that the OTA slot was staged safely.")
+        if ble:
+            say("Rebooting tinyTouch to apply firmware...")
+            serial_exchange(device, "OTA REBOOT", timeout=5)
 
 
 def serial_exchange(device, command: str, *, timeout: float = 8.0) -> list[str]:
@@ -2395,6 +2607,29 @@ def network_test() -> None:
     say("network ok")
 
 
+def _finish_ota_update(port: str, *, expected_version: str | None = None) -> None:
+    if tinytouch_transport.is_ble_port(port):
+        say("Waiting for tinyTouch to reboot over BLE...")
+        new_status = wait_for_ble_reconnect(port, timeout=30.0)
+        reported = new_status.get("firmware", "").strip()
+        if expected_version is not None and reported != expected_version:
+            raise ToolError(
+                f"Firmware update over BLE finished, but tinyTouch reported version "
+                f"{reported or 'unknown'!r} instead of {expected_version!r}."
+            )
+        if not reported:
+            raise ToolError(
+                "tinyTouch reconnected over BLE, but did not report a firmware version."
+            )
+        message = f"Update complete over BLE. tinyTouch is now running firmware {reported}."
+        notify("tinyTouch update complete", message)
+        say(message)
+        return
+    message = "Update ready. Unplug and reconnect tinyTouch to finish."
+    notify("tinyTouch update ready", message)
+    say(message)
+
+
 def command_update(args: argparse.Namespace) -> None:
     firmware_file = getattr(args, "firmware_file", None)
     if firmware_file is not None:
@@ -2408,9 +2643,7 @@ def command_update(args: argparse.Namespace) -> None:
         protocol6(status(port))
         # The device verifies the OTA signature before activating the image.
         stage_ota(port, image, hashlib.sha256(image).hexdigest())
-        message = "Update ready. Unplug and reconnect tinyTouch to finish."
-        notify("tinyTouch update ready", message)
-        say(message)
+        _finish_ota_update(port)
         return
     root, manifest = update_release(getattr(args, "release_version", None))
     release_version = manifest["version"]
@@ -2465,9 +2698,7 @@ def command_update(args: argparse.Namespace) -> None:
             "The downloaded firmware checksum does not match the release manifest."
         )
     stage_ota(port, image, digest)
-    message = "Update ready. Unplug and reconnect tinyTouch to finish."
-    notify("tinyTouch update ready", message)
-    say(message)
+    _finish_ota_update(port, expected_version=release_version)
 
 
 def command_rom(args: argparse.Namespace) -> None:
@@ -2497,6 +2728,9 @@ def command_status(args: argparse.Namespace) -> None:
                 "piv_touch": "Touch-activated PIV",
                 "piv_touch_active": "PIV touch active",
                 "piv_visible": "Smart card visible",
+                "ble": "BLE transport",
+                "ble_connected": "BLE connected",
+                "ble_bonded": "BLE bonded",
             }
             show_fields(
                 [
@@ -2541,6 +2775,10 @@ def command_status(args: argparse.Namespace) -> None:
     if data.get("mode") == "piv":
         rows.append(
             ("Smart card", "Ready" if data.get("piv") == "ready" else "Not configured")
+        )
+    elif data.get("mode") == "ble":
+        rows.append(
+            ("Bluetooth", "Connected" if data.get("ble_connected") == "yes" else "Disconnected")
         )
     show_fields(rows)
 
@@ -3224,6 +3462,9 @@ def bounded_integer(minimum: int, maximum: int):
 
 def command_ports(args: argparse.Namespace) -> None:
     ports = detect_ports()
+    for ble_port in detect_ble_ports():
+        if ble_port not in ports:
+            ports.append(ble_port)
     if args.json:
         say(json.dumps(ports))
     elif ports:
@@ -3231,7 +3472,24 @@ def command_ports(args: argparse.Namespace) -> None:
             say(port)
         say("Run 'tinytouch --port PATH' to select a device.")
     else:
-        say("No USB serial devices were found. Connect tinyTouch with a USB cable that supports data and try again.")
+        say("No USB serial or BLE tinyTouch devices were found. Connect tinyTouch with a USB cable that supports data or pair over Bluetooth and try again.")
+
+
+def command_ble_clear_bonds(args: argparse.Namespace) -> None:
+    import tinytouch_ble
+
+    port = choose_port(args.port)
+    with foreground_session(port) as connected_port:
+        if isinstance(connected_port, str):
+            port = connected_port
+        device = status(port)
+        protocol6(device)
+        device_id = device_account(port)
+        unlock(port, reason="clear BLE pairing bonds")
+        serial_command(port, "BLE CLEAR_BONDS", timeout=8)
+    tinytouch_ble.forget_ble_device(device_id)
+    say(f"Cleared BLE pairing bonds for {device_id}.")
+    say("Remove 'tinyTouch' in System Settings → Bluetooth to clear the macOS bond too.")
 
 
 def command_help(args: argparse.Namespace) -> None:
@@ -3272,16 +3530,16 @@ def parser() -> argparse.ArgumentParser:
         epilog=("Examples:\n  tinytouch                         Open the interactive menu\n  tinytouch config                  Show saved settings\n  tinytouch config list             List values and limits\n  tinytouch led preset ocean        Apply an LED theme\n  tinytouch led color idle purple   Set the idle ring color\n  tinytouch enroll 2                 Enroll one complete finger\n  tinytouch --verbose test           Diagnose a connection\n\nRun 'tinytouch COMMAND --help' for syntax and command examples.\nAfter enrollment, changes require fingerprint approval. The new lighting controls require firmware 0.1.34-dev.1 or later."),
     )
     parser.add_argument("--verbose", action="store_true", help="Show command and device diagnostics.")
-    parser.add_argument("--port", help="Use this USB serial device for commands and the interactive menu.")
+    parser.add_argument("--port", help="Use this USB serial device or BLE endpoint (ble:TT-...) for commands and the interactive menu.")
     parser.add_argument("--version", action="version", version=f"tinyTouch CLI {CLI_VERSION}",
                         help="Show the CLI version and exit the CLI.")
     parser.set_defaults(func=command_menu)
     sub = parser.add_subparsers(dest="command", title="Commands", metavar="COMMAND")
     menu = sub.add_parser("menu", help="Open the interactive menu.")
-    menu.add_argument("--port", default=argparse.SUPPRESS, help="Use this USB serial path instead of the global --port value.")
+    menu.add_argument("--port", default=argparse.SUPPRESS, help="Use this device port instead of the global --port value.")
     menu.set_defaults(func=command_menu)
-    setup = sub.add_parser("setup", help="Set up fingerprints and HID or PIV authentication on this Mac.")
-    setup.add_argument("--mode", choices=("hid", "piv"), help="Select HID password entry or PIV smart card authentication. If omitted, the command prompts for a mode.")
+    setup = sub.add_parser("setup", help="Set up fingerprints and HID, PIV, or BLE authentication on this Mac.")
+    setup.add_argument("--mode", choices=("hid", "piv", "ble"), help="Select HID password entry, PIV smart card authentication, or BLE wireless password entry. If omitted, the command prompts for a mode.")
     setup.add_argument("--port", default=argparse.SUPPRESS, help="Use this USB serial path instead of the global --port value.")
     setup.add_argument("--skip-enroll", action="store_true", help="Skip initial enrollment and keep the existing fingerprints.")
     setup.add_argument("--no-pair", action="store_true", help="Skip the macOS PIV pairing step during setup.")
@@ -3308,10 +3566,22 @@ def parser() -> argparse.ArgumentParser:
     upgrade_helper = sub.add_parser("_upgrade-helper", help=argparse.SUPPRESS)
     upgrade_helper.add_argument("--port")
     upgrade_helper.set_defaults(func=command_upgrade_helper)
-    mode = sub.add_parser("mode", help="Switch the device between HID and PIV mode.")
-    mode.add_argument("mode", choices=("hid", "piv"))
+    mode = sub.add_parser("mode", help="Switch the device between HID, PIV, and BLE mode.")
+    mode.add_argument("mode", choices=("hid", "piv", "ble"))
     mode.add_argument("--port", default=argparse.SUPPRESS, help="Use this USB serial path instead of the global --port value.")
     mode.set_defaults(func=command_mode)
+    ble_cmd = sub.add_parser("ble", help="Manage Bluetooth Low Energy connections and pairing bonds.")
+    ble_actions = ble_cmd.add_subparsers(dest="ble_action", metavar="ACTION", required=True)
+    ble_clear = ble_actions.add_parser(
+        "clear-bonds",
+        help="Clear stored BLE pairing bonds on tinyTouch and forget cached BLE metadata on this Mac.",
+    )
+    ble_clear.add_argument(
+        "--port",
+        default=argparse.SUPPRESS,
+        help="Use this device port instead of the global --port value.",
+    )
+    ble_clear.set_defaults(func=command_ble_clear_bonds)
     led = sub.add_parser("led", help="Configure sensor ring colors, effects, presets, and previews.",
                          formatter_class=argparse.RawDescriptionHelpFormatter,
                          description="View or change the sensor ring settings. The on, off, and only-auth commands remain available.",
@@ -3387,7 +3657,7 @@ def parser() -> argparse.ArgumentParser:
     update_source = update.add_mutually_exclusive_group()
     update_source.add_argument("--release-version", help=argparse.SUPPRESS)
     update_source.add_argument("--file", dest="firmware_file", type=Path,
-                               help="Stage a local signed firmware image over USB using OTA.")
+                               help="Stage a local signed firmware image over USB or BLE using OTA.")
     update.set_defaults(func=command_update)
     rom = sub.add_parser(
         "rom",
@@ -3448,31 +3718,32 @@ def parser() -> argparse.ArgumentParser:
     hid_smoke.set_defaults(func=command_hid_smoke)
     enroll_demo = sub.add_parser("enroll-demo", help="Preview fingerprint enrollment without connecting a device.")
     enroll_demo.set_defaults(func=command_enroll_demo)
-    ports = sub.add_parser("ports", help="List USB serial ports without opening a device connection.")
-    ports.add_argument("--json", action="store_true", help="Show USB serial paths as JSON.")
+    ports = sub.add_parser("ports", help="List USB serial and BLE tinyTouch endpoints without opening a device connection.")
+    ports.add_argument("--json", action="store_true", help="Show discovered device ports as JSON.")
     ports.set_defaults(func=command_ports)
     help_cmd = sub.add_parser("help", help="Show general or command help.")
     help_cmd.add_argument("topic", nargs="?", help="Select a command to explain.")
     help_cmd.set_defaults(func=command_help)
     examples = {
         "menu": ("Choose an action with the arrow keys and Enter. The CLI exits after the action finishes.", "tinytouch\ntinytouch menu --port /dev/cu.usbmodem101"),
-        "setup": ("Configure this Mac. Enroll a fingerprint if the sensor is empty. Keep any existing fingerprint enrollment.", "tinytouch setup\ntinytouch setup --mode hid\ntinytouch setup --mode piv --no-pair"),
-        "mode": ("Change the device mode after fingerprint approval. Reconnect when prompted. The command checks the active mode.", "tinytouch mode hid\ntinytouch mode piv"),
+        "setup": ("Configure this Mac. Enroll a fingerprint if the sensor is empty. Keep any existing fingerprint enrollment.", "tinytouch setup\ntinytouch setup --mode hid\ntinytouch setup --mode ble\ntinytouch setup --mode piv --no-pair"),
+        "mode": ("Change the device mode after fingerprint approval. Reconnect when prompted. The command checks the active mode.", "tinytouch mode hid\ntinytouch mode piv\ntinytouch mode ble"),
+        "ble": ("Manage Bluetooth Low Energy pairing bonds on tinyTouch and this Mac.", "tinytouch ble clear-bonds"),
         "enroll": ("Enroll the left, right, top, and center views of the same finger. Confirm replacement before using an occupied fingerprint block.", "tinytouch enroll 2\ntinytouch enroll 2 --replace"),
         "delete": ("Delete all views in the selected fingerprint block after fingerprint approval. Keep the other fingerprint blocks.", "tinytouch delete 2"),
         "fingers": ("Read occupied fingerprint blocks, partial enrollment, pending cleanup, and available capacity. Keep the existing enrollment.", "tinytouch fingers"),
         "computers": ("List or remove registered HID computers. Use HID setup to add this Mac. Removing the last computer selects PIV mode.", "tinytouch computers\ntinytouch computers remove HOST_ID\ntinytouch setup --mode hid"),
         "factory-reset": ("Clear fingerprints, PIV identities, registered computers, device settings, and this device's local HID credentials. macOS smart-card pairings are preserved. Confirm the reset and approve it with an enrolled fingerprint.", "tinytouch factory-reset"),
-        "update": ("Update from one verified release, or use --file to stage a local signed firmware image over USB using OTA. Approve with an enrolled finger, then reconnect after staging.", "tinytouch update\ntinytouch update --file signed-firmware.bin"),
+        "update": ("Update from one verified release, or use --file to stage a local signed firmware image over USB or BLE using OTA. Approve with an enrolled finger.", "tinytouch update\ntinytouch update --file signed-firmware.bin"),
         "uninstall": ("Stop and remove the background service. Saved credentials and the CLI stay installed.", "tinytouch uninstall"),
         "rom": ("Show the physical ROM bootloader instructions. This command does not flash the device.", "tinytouch rom"),
         "status": ("Show full device status as JSON, or use --summary for a short overview.", "tinytouch status --summary\ntinytouch status"),
-        "test": ("Check USB serial communication and device status. Use --verbose to show protocol diagnostics.", "tinytouch test\ntinytouch --verbose test\ntinytouch ports"),
+        "test": ("Check USB serial or BLE communication and device status. Use --verbose to show protocol diagnostics.", "tinytouch test\ntinytouch --verbose test\ntinytouch ports"),
         "logs": ("Read recent touch and HID events without starting fingerprint capture.", "tinytouch logs"),
         "keys": ("Create a PIV identity after fingerprint approval. Use 'setup' for the full macOS configuration process.", "tinytouch keys"),
         "pair": ("Pair the PIV identity with the current macOS user. Authorize macOS as an administrator and approve pairing with an enrolled fingerprint.", "tinytouch pair"),
         "enroll-demo": ("Preview enrollment without connecting a device. Press Tab to simulate a tap. Press q to exit.", "tinytouch enroll-demo"),
-        "ports": ("List available USB serial paths without opening a device connection. Use --port PATH to select a device for a command.", "tinytouch ports\ntinytouch ports --json\ntinytouch --port /dev/cu.usbmodem101 status"),
+        "ports": ("List available USB serial and BLE device ports without opening a device connection. Use --port PATH to select a device for a command.", "tinytouch ports\ntinytouch ports --json\ntinytouch --port /dev/cu.usbmodem101 status\ntinytouch --port ble:TT-AABBCCDDEEFF status"),
     }
     for name, (description, commands) in examples.items():
         entry = sub.choices[name]
