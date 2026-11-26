@@ -65,6 +65,19 @@ class ProtocolSixFirmwareTests(unittest.TestCase):
         self.assertIn("piv_create_identity", piv)
         self.assertIn("piv_reload_keys()", piv)
 
+    def test_piv_auth_grants_presence_after_match_and_usb_discovery(self) -> None:
+        console = self.source("config_console.c")
+        request = console.split("static bool piv_auth(void) {", 1)[1].split("\n}", 1)[0]
+        guard, grant = request.split("usb_ccid_touch_begin();")
+        self.assertIn("!fingerprint_authorize_prompted(touch_prompt)", guard)
+        self.assertIn("epoch != host_pairing_epoch() || !tud_cdc_connected()", guard)
+        self.assertIn('reply("OK PIV AUTH")', grant)
+        self.assertNotIn("piv_note_user_presence", request)
+        dispatch = console.split("bool grant_piv = handle_command();", 1)[1]
+        self.assertLess(dispatch.index("usb_ccid_end_console_command();"),
+                        dispatch.index("if (grant_piv)"))
+        self.assertIn("if (usb_ccid_wait_for_piv()) piv_note_user_presence();", dispatch)
+
     def test_piv_certificates_separate_login_and_keychain_usage(self) -> None:
         piv = self.source("piv.c")
         self.assertIn("#define PIV_IDENTITY_SCHEMA 3", piv)

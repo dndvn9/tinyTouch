@@ -153,6 +153,17 @@ static bool wait_hid_ready(uint32_t session) {
   return hid_session_id() == session;
 }
 
+static bool wait_after_hid_report(int64_t deadline, uint32_t session) {
+  int64_t remaining;
+  while ((remaining = deadline - esp_timer_get_time()) > 0) {
+    if (esp_timer_start_once(hid_pacing_timer, remaining) != ESP_OK) return false;
+    xSemaphoreTake(hid_signal, pdMS_TO_TICKS(2000));
+    (void)esp_timer_stop(hid_pacing_timer);
+    if (hid_transfer_status() != HID_COMPLETE || hid_session_id() != session) return false;
+  }
+  return true;
+}
+
 static bool send_hid_report(uint8_t modifier, const uint8_t *keys, uint32_t session) {
   if (!wait_hid_ready(session)) return false;
   int64_t earliest_next = esp_timer_get_time() + device_config_typing_delay_ms() * 1000LL;
@@ -172,14 +183,7 @@ static bool send_hid_report(uint8_t modifier, const uint8_t *keys, uint32_t sess
   // USB completion and the configured minimum spacing are independent. A
   // high-resolution timer honors 1–9 ms settings without rounding to zero or
   // adding a 10 ms scheduler tick after every keyboard report.
-  int64_t remaining;
-  while ((remaining = earliest_next - esp_timer_get_time()) > 0) {
-    if (esp_timer_start_once(hid_pacing_timer, remaining) != ESP_OK) return false;
-    xSemaphoreTake(hid_signal, pdMS_TO_TICKS(2000));
-    (void)esp_timer_stop(hid_pacing_timer);
-    if (hid_transfer_status() != HID_COMPLETE || hid_session_id() != session) return false;
-  }
-  return true;
+  return wait_after_hid_report(earliest_next, session);
 }
 
 static bool send_key(uint8_t modifier, uint8_t key, uint32_t session) {
@@ -419,6 +423,22 @@ static void end_password_request(void) {
   taskEXIT_CRITICAL(&hid_transfer_lock);
 }
 
+// An authenticated refusal completes this request without releasing a password.
+static bool valid_password_skip(const char *response, const char *nonce,
+                                const device_hid_host_t *hosts, size_t host_count) {
+  char material[41];
+  uint8_t supplied[32], expected[32];
+  if (strncmp(response, "PW_SKIP ", 8) != 0 || strlen(response) != 105 ||
+      memcmp(response + 8, nonce, 32) != 0 || response[40] != ' ' ||
+      !hex_to_bytes(response + 41, supplied, sizeof(supplied))) return false;
+  snprintf(material, sizeof(material), "PW_SKIP|%s", nonce);
+  for (size_t i = 0; i < host_count; i++) {
+    if (hmac_sha256(hosts[i].key, material, expected) &&
+        constant_time_equal(supplied, expected, sizeof(expected))) return true;
+  }
+  return false;
+}
+
 static bool wait_for_password(const char *nonce, uint32_t session,
                               const device_hid_host_t *hosts, size_t host_count,
                               bool legacy, TickType_t timeout, char response[640],
@@ -432,6 +452,10 @@ static bool wait_for_password(const char *nonce, uint32_t session,
         hid_session_id() != session) return false;
     *password_length = capacity;
     bool valid = false;
+    if (valid_password_skip(response, nonce, hosts, host_count)) {
+      *password_length = 0;
+      return true;
+    }
     if (host_count > 1 && strncmp(response, "PW2 ", 4) == 0) {
       valid = decrypt_password_v2(nonce, response, hosts, host_count, password, password_length);
     } else if (legacy && strncmp(response, "PW ", 3) == 0) {
@@ -495,24 +519,25 @@ static bool request_and_type_password(fingerprint_match_t match) {
     if (used <= 0 || (size_t)used >= sizeof(event)) goto done;
     touch_pin_hid_log_event("hid_requested", match.slot);
     config_console_send_line(event);
-    if (wait_for_password(nonce, session, hosts, host_count, false,
-                          pdMS_TO_TICKS(1500), response, password, &password_length)) {
-      touch_pin_hid_log_event("hid_typing", match.slot);
-      result = type_ascii_in_session(password, password_length, session);
-      goto done;
+    if (!wait_for_password(nonce, session, hosts, host_count, false,
+                           pdMS_TO_TICKS(1500), response, password, &password_length)) {
+      if (hid_session_id() != session) goto done;
+      password_length = sizeof(password);
+      snprintf(material, sizeof(material), "EV|%s|%lu|%u|%u", nonce,
+               (unsigned long)event_counter, match.slot, match.score);
+      if (!hmac_sha256(pairing_key, material, event_mac)) goto done;
+      bytes_to_hex(event_mac, sizeof(event_mac), mac_hex);
+      snprintf(event, sizeof(event), "EV %s %lu %u %u %s", nonce,
+               (unsigned long)event_counter, match.slot, match.score, mac_hex);
+      touch_pin_hid_log_event("hid_legacy_retry", match.slot);
+      config_console_send_line(event);
+      if (!wait_for_password(nonce, session, hosts, host_count, true,
+                             pdMS_TO_TICKS(4500), response, password, &password_length)) goto done;
     }
-    if (hid_session_id() != session) goto done;
-    password_length = sizeof(password);
-    snprintf(material, sizeof(material), "EV|%s|%lu|%u|%u", nonce,
-             (unsigned long)event_counter, match.slot, match.score);
-    if (!hmac_sha256(pairing_key, material, event_mac)) goto done;
-    bytes_to_hex(event_mac, sizeof(event_mac), mac_hex);
-    snprintf(event, sizeof(event), "EV %s %lu %u %u %s", nonce,
-             (unsigned long)event_counter, match.slot, match.score, mac_hex);
-    touch_pin_hid_log_event("hid_legacy_retry", match.slot);
-    config_console_send_line(event);
-    if (!wait_for_password(nonce, session, hosts, host_count, true,
-                           pdMS_TO_TICKS(4500), response, password, &password_length)) goto done;
+  }
+  if (!password_length) {
+    touch_pin_hid_log_event("hid_input_blocked", match.slot);
+    goto done;
   }
   touch_pin_hid_log_event("hid_typing", match.slot);
   result = type_ascii_in_session(password, password_length, session);
@@ -574,7 +599,11 @@ static bool prepare_piv_touch(void) {
         continue;
       }
       touch_pin_hid_log_event("piv_wake_sent", 0);
-      vTaskDelay(pdMS_TO_TICKS(700));
+      int64_t card_due = esp_timer_get_time() + device_config_piv_wake_delay_ms() * 1000LL;
+      if (!wait_after_hid_report(card_due, session)) {
+        if (session == hid_session_id()) return false;
+        continue;
+      }
       if (session == hid_session_id() && tud_mounted() && !tud_suspended() &&
           device_config_mode() == DEVICE_MODE_PIV) {
         usb_ccid_touch_begin();
@@ -588,14 +617,19 @@ static bool prepare_piv_touch(void) {
   return false;
 }
 
-static bool wait_for_piv_pin(uint32_t session) {
-  if (!usb_ccid_touch_enabled()) return true;
+static bool wait_for_piv_pin(uint32_t session, bool *auto_type) {
+  if (!usb_ccid_touch_enabled()) {
+    *auto_type = device_config_options().piv_auto_type;
+    return true;
+  }
   int64_t pin_due = esp_timer_get_time() + (int64_t)device_config_piv_delay_ms() * 1000;
   while (hid_session_id() == session && device_config_mode() == DEVICE_MODE_PIV &&
          !tud_suspended() && usb_ccid_touch_ready() && !fingerprint_prompted_authorization_active()) {
+    *auto_type = device_config_options().piv_auto_type;
+    if (!*auto_type) return true;
     if (esp_timer_get_time() < pin_due) {
       vTaskDelay(1);
-    } else if (fingerprint_present_hint() && device_config_options().piv_auto_type) {
+    } else if (fingerprint_present_hint()) {
       // macOS does not report focus over USB. A held finger lets the user wait for the PIN field.
       fingerprint_wait_for_touch();
     } else {
@@ -658,12 +692,12 @@ static void handle_fingerprint_match(fingerprint_match_t match) {
     bool discovered = prepare_piv_touch() && usb_ccid_wait_for_piv();
     // Showing the card can reconnect USB. Bind PIN entry to the session after discovery.
     uint32_t session = hid_session_id();
-    if (!discovered || !wait_for_piv_pin(session)) {
+    bool auto_type;
+    if (!discovered || !wait_for_piv_pin(session, &auto_type)) {
       usb_ccid_touch_cancel();
       touch_pin_hid_log_event(discovered ? "piv_entry_cancelled" : "piv_discovery_timeout", match.slot);
       return;
     }
-    bool auto_type = device_config_options().piv_auto_type;
     if (auto_type && !piv_entry_allowed(touched_at, reporter_active, session)) {
       // The focused field is not a password field. Hide the card and type nothing.
       usb_ccid_touch_cancel();
@@ -708,6 +742,7 @@ static void touch_hid_task(void *arg) {
       // still touching the sensor. Disarm that touch until a lift is observed
       // so it cannot become a second background match and type into the CLI.
       runtime.presence_armed = false;
+      fingerprint_take_lift();
       if (runtime.state == AUTH_STATE_CAPTURING) usb_ccid_touch_cancel();
       auth_wait_for_lift(&runtime, xTaskGetTickCount());
       vTaskDelay(pdMS_TO_TICKS(10));
@@ -738,12 +773,14 @@ static void touch_hid_task(void *arg) {
     if (!present) runtime.presence_armed = true;
 
     if (runtime.state == AUTH_STATE_WAITING_FOR_LIFT) {
-      if (!present && (TickType_t)(now - runtime.state_started) >=
-                          pdMS_TO_TICKS(device_config_touch_cooldown_ms())) {
-        runtime.state = AUTH_STATE_IDLE;
+      if (fingerprint_take_lift()) runtime.presence_armed = true;
+      // A lift during cooldown still arms the next touch, even if it is already held.
+      if (!runtime.presence_armed || (TickType_t)(now - runtime.state_started) <
+                                        pdMS_TO_TICKS(device_config_touch_cooldown_ms())) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        continue;
       }
-      vTaskDelay(pdMS_TO_TICKS(10));
-      continue;
+      runtime.state = AUTH_STATE_IDLE;
     }
 
     // Retry only while the same finger is present, for at most 750 ms. A
@@ -779,6 +816,7 @@ static void touch_hid_task(void *arg) {
         continue;
       }
       runtime.presence_armed = false;
+      fingerprint_take_lift();
       runtime.state = AUTH_STATE_CAPTURING;
       runtime.state_started = now;
       touch_pin_hid_log_event("touch_detected", 0);
@@ -792,14 +830,14 @@ static void touch_hid_task(void *arg) {
     if (match.slot == 0) {
       usb_ccid_touch_cancel();
       touch_pin_hid_log_event("finger_no_match", 0);
-      auth_wait_for_lift(&runtime, xTaskGetTickCount());
+      runtime.state = AUTH_STATE_WAITING_FOR_LIFT;
       continue;
     }
 
     touch_pin_hid_log_event("finger_matched", match.slot);
     // LED feedback runs independently, including its bounded return to idle.
     handle_fingerprint_match(match);
-    auth_wait_for_lift(&runtime, xTaskGetTickCount());
+    runtime.state = AUTH_STATE_WAITING_FOR_LIFT;
   }
 }
 
@@ -850,11 +888,12 @@ void tud_hid_report_failed_cb(uint8_t instance, hid_report_type_t type,
 
 bool touch_pin_hid_submit_response(const char *response) {
   if (!password_responses ||
-      (strncmp(response, "PW ", 3) != 0 && strncmp(response, "PW2 ", 4) != 0) ||
+      (strncmp(response, "PW ", 3) != 0 && strncmp(response, "PW2 ", 4) != 0 &&
+       strncmp(response, "PW_SKIP ", 8) != 0) ||
       strlen(response) >= 640) {
     return false;
   }
-  const char *nonce = response + 3;
+  const char *nonce = response + (strncmp(response, "PW_SKIP ", 8) == 0 ? 8 : 3);
   if (strncmp(response, "PW2 ", 4) == 0) {
     const char *separator = strchr(response + 4, ' ');
     if (!separator || separator - (response + 4) != DEVICE_CONFIG_HID_KEY_ID_SIZE * 2)

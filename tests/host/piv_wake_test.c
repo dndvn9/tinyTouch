@@ -20,7 +20,8 @@ static bool enabled, suspended, allow_wake, send_ok, reconnect_deferred;
 static bool unmounted;
 static unsigned resume_at, disconnect_at, lift_at, prompt_at, expires_at, hid_ready_at, reset_at;
 static unsigned grants, pin_entries, cancels;
-static uint16_t delay_ms;
+static uint16_t delay_ms, wake_delay_ms;
+static unsigned wake_key_at;
 static device_options_t options;
 static unsigned now, session, remote_requests, keypresses, insertions;
 
@@ -38,9 +39,8 @@ static int device_config_mode(void) { return DEVICE_MODE_PIV; }
 static unsigned hid_session_id(void) { return session; }
 static unsigned xTaskGetTickCount(void) { return pdMS_TO_TICKS(now); }
 static int64_t esp_timer_get_time(void) { return (int64_t)now * 1000; }
-static int64_t esp_timer_get_time(void);
-static void vTaskDelay(unsigned ticks) {
-  now += ticks * 10;
+static void advance_ms(unsigned ms) {
+  now += ms;
   // The helper reports again once it reconnects after the card is inserted.
   if (next_screen_at && now >= next_screen_at) {
     screen = next_screen; screen_at = esp_timer_get_time(); next_screen_at = 0;
@@ -51,10 +51,32 @@ static void vTaskDelay(unsigned ticks) {
   if (reset_at && now >= reset_at) { suspended = false; unmounted = true; session++; reset_at = 0; }
   if (unmounted && hid_ready_at && now >= hid_ready_at) unmounted = false;
 }
+static void vTaskDelay(unsigned ticks) { advance_ms(ticks * 10); }
+
+#define ESP_OK 0
+#define HID_COMPLETE 1
+static int hid_pacing_timer, hid_signal;
+static unsigned timer_ms;
+static int hid_transfer_status(void) { return HID_COMPLETE; }
+static int esp_timer_start_once(int timer, int64_t remaining_us) {
+  (void)timer;
+  assert(remaining_us > 0 && remaining_us % 1000 == 0);
+  timer_ms = (unsigned)(remaining_us / 1000);
+  return ESP_OK;
+}
+static void xSemaphoreTake(int signal, unsigned ticks) {
+  (void)signal;
+  advance_ms(timer_ms < ticks * 10 ? timer_ms : ticks * 10);
+}
+static int esp_timer_stop(int timer) { (void)timer; return ESP_OK; }
+
+/* pacing */
+
 static bool send_key(uint8_t modifier, uint8_t key, unsigned expected_session) {
   assert((reconnect_deferred || screen == HOST_SCREEN_UNLOCKED) &&
          !suspended && !insertions && expected_session == session);
   assert(modifier == KEYBOARD_MODIFIER_LEFTSHIFT && key == 0);
+  wake_key_at = now;
   keypresses++;
   return send_ok;
 }
@@ -66,7 +88,7 @@ static void touch_pin_hid_log_event(const char *name, int value) {
   (void)name; (void)value;
 }
 static void usb_ccid_touch_begin(void) {
-  assert(keypresses >= 1 && now >= 700);
+  assert(keypresses >= 1 && now - wake_key_at >= wake_delay_ms);
   insertions++;
   expires_at = now + 20000;
 }
@@ -80,6 +102,7 @@ static void usb_ccid_touch_cancel(void) { expires_at = 0; cancels++; }
 static bool fingerprint_present_hint(void) { return now < lift_at; }
 static void fingerprint_wait_for_touch(void) { vTaskDelay(1); }
 static bool fingerprint_prompted_authorization_active(void) { return prompt_at && now >= prompt_at; }
+static uint16_t device_config_piv_wake_delay_ms(void) { return wake_delay_ms; }
 static uint16_t device_config_piv_delay_ms(void) { return delay_ms; }
 static device_options_t device_config_options(void) { return options; }
 static bool request_and_type_password(fingerprint_match_t match) { (void)match; return false; }
@@ -99,6 +122,7 @@ static void reset(void) {
   grants = pin_entries = cancels = 0;
   options.piv_auto_type = true;
   delay_ms = 50;
+  wake_delay_ms = 700;
   now = session = remote_requests = keypresses = insertions = 0;
   screen = next_screen = HOST_SCREEN_NONE;
   screen_at = 0;
@@ -113,6 +137,11 @@ static void report(host_screen_t state, unsigned age_ms) {
 }
 
 int main(void) {
+  const uint16_t wake_delays[] = {0, 1, 9, 25, 700, 1250, 5000};
+  for (size_t i = 0; i < sizeof(wake_delays) / sizeof(wake_delays[0]); i++) {
+    reset(); wake_delay_ms = wake_delays[i];
+    assert(prepare_piv_touch() && now == wake_delay_ms && insertions == 1);
+  }
   reset();
   assert(prepare_piv_touch() && insertions == 1 && !remote_requests);
   reset(); suspended = true; resume_at = 1500;
@@ -163,7 +192,7 @@ int main(void) {
   assert(!pin_entries && !grants && cancels == 1 && now == 3000);
   reset(); options.piv_auto_type = false; lift_at = 7000;
   handle_fingerprint_match(match);
-  assert(!pin_entries && grants == 1 && !cancels && now == 750);
+  assert(!pin_entries && grants == 1 && !cancels && now == 700);
   reset(); enabled = false; lift_at = 7000;
   handle_fingerprint_match(match);
   assert(pin_entries == 1 && !insertions && now == 0);
@@ -200,7 +229,11 @@ int main(void) {
   assert(!pin_entries && !grants && cancels == 1 && now == 11800);
   // Disabling automatic entry still grants presence without asking the helper.
   reset(); options.piv_auto_type = false; report(HOST_SCREEN_PASSWORD, 1000);
+  delay_ms = 5000; lift_at = 20000;
   handle_fingerprint_match(match);
-  assert(grants == 1 && !pin_entries && !cancels && now == 10750);
+  assert(grants == 1 && !pin_entries && !cancels && now == 10700);
+  reset(); options.piv_auto_type = false; prompt_at = 700;
+  handle_fingerprint_match(match);
+  assert(!grants && !pin_entries && cancels == 1);
   return 0;
 }

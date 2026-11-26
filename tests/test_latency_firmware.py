@@ -43,6 +43,8 @@ class FirmwareLatencyTests(unittest.TestCase):
     def test_helper_requests_end_when_usb_session_changes(self):
         source = (MAIN / "touch_pin_hid.c").read_text()
         self.run_harness("hid_request_test.c", {
+            "hex": section(source, "static int hex_value(", "static bool hmac_sha256("),
+            "compare": section(source, "static bool constant_time_equal(", "static bool decrypt_password("),
             "request": section(source, "static bool begin_password_request(", "typedef enum {\n  AUTH_STATE_IDLE"),
             "submit": section(source, "bool touch_pin_hid_submit_response(", "uint8_t const *tud_hid_descriptor_report_cb("),
         })
@@ -50,6 +52,7 @@ class FirmwareLatencyTests(unittest.TestCase):
     def test_piv_wake_and_pin_entry(self):
         source = (MAIN / "touch_pin_hid.c").read_text()
         self.run_harness("piv_wake_test.c", {
+            "pacing": section(source, "static bool wait_after_hid_report(", "static bool send_hid_report("),
             "prepare": section(source, "static bool prepare_piv_touch(",
                                "static void auth_wait_for_lift("),
         })

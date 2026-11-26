@@ -15,7 +15,7 @@ Choose HID explicitly on each Mac that needs keyboard fallback. Enter that accou
 
 Focus the intended password field before touching. Newly configured secure HID helpers require macOS Secure Event Input before they release a password. That signal is system-wide and does not identify the destination field or application. Some password prompts do not enable it. Use the normal macOS authentication method in that case. If the Mac password changes, choose HID and use **Update HID password** on that Mac.
 
-**Paired HID Macs** displays opaque IDs. Record the ID when adding a Mac, select the intended device, then use **Revoke** with that host ID. An exhausted registry requires explicit removal. Native smart-card associations are local to each Mac and must be removed from the corresponding account through its smart-card settings or the administrator's sc_auth workflow. Removing a HID host has no effect on its native PIV pairing.
+**Paired HID Macs** displays opaque IDs. Record the ID when adding a Mac, select the intended device, then use **Revoke** with that host ID. An exhausted registry requires explicit removal. To remove the selected device’s native PIV pairing from your account, choose **Mac Setup & Authentication → Remove PIV pairing…** and approve the macOS administrator prompt. Removing a HID host has no effect on its native PIV pairing.
 
 ## Firmware and compatibility
 

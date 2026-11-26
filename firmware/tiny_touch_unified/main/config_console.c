@@ -160,11 +160,11 @@ static void status(void) {
   bool sensor_is_ready = fingerprint_is_ready();
   snprintf(line, sizeof(line),
            "OK STATUS protocol=6 firmware=%s build=%s mode=%s piv=%s sensor=%s fingerprints=%d "
-           "piv_id=%s pair_wrap=1 hosts=%u ota=%s led=%s led_only_auth=1 finger_groups=1 config_values=1 custom_config=1 "
+           "piv_id=%s piv_auth=1 pair_wrap=1 hosts=%u ota=%s led=%s led_only_auth=1 finger_groups=1 config_values=1 custom_config=1 "
            "typing_delay_ms=%u submit_enter=%u touch_cooldown_ms=%u "
            "led_idle_color=%u led_success_color=%u led_failure_color=%u led_idle_end_color=%u "
            "led_idle_effect=%u led_idle_cycles=%u led_feedback_ms=%u piv_auto_type=%u "
-           "led_control=%s led_sync=%s piv_touch=%s piv_touch_active=%s piv_visible=%s piv_delay_ms=%u",
+           "led_control=%s led_sync=%s piv_touch=%s piv_touch_active=%s piv_visible=%s piv_delay_ms=%u piv_wake_delay_ms=%u",
            TINYTOUCH_FIRMWARE_VERSION, TINYTOUCH_BUILD_ID, device_config_mode_name(),
            piv_uses_provisioned_keys() ? "ready" : "unconfigured",
            sensor_is_ready ? "ready" : "offline", count, identity,
@@ -178,7 +178,8 @@ static void status(void) {
            fingerprint_led_control_status(), fingerprint_led_update_pending() ? "pending" : "synced",
            device_config_piv_touch_enabled() ? "on" : "off",
            usb_ccid_touch_enabled() ? "on" : "off",
-           usb_ccid_piv_visible() ? "yes" : "no", (unsigned)device_config_piv_delay_ms());
+           usb_ccid_piv_visible() ? "yes" : "no", (unsigned)device_config_piv_delay_ms(),
+           (unsigned)device_config_piv_wake_delay_ms());
 
   reply(line);
 }
@@ -210,6 +211,8 @@ static void set_value(char *arguments) {
   }
   else if (ok && strcmp(arguments, "PIV_TOUCH") == 0 && number <= 1)
     ok = device_config_set_piv_touch_enabled(number != 0);
+  else if (ok && strcmp(arguments, "PIV_WAKE_DELAY") == 0)
+    ok = device_config_set_piv_wake_delay_ms(number);
   else if (ok && strcmp(arguments, "PIV_DELAY") == 0)
     ok = device_config_set_piv_delay_ms(number);
   else if (ok) {
@@ -445,6 +448,25 @@ static void piv_open(void) {
   usb_ccid_open_setup();
 }
 
+// The console holds the USB policy lock until the acknowledgement has drained.
+static bool piv_auth(void) {
+  if (device_config_mode() != DEVICE_MODE_PIV || !piv_uses_provisioned_keys() ||
+      !usb_ccid_touch_enabled() || firmware_update_active()) {
+    reply("ERR PIV AUTH not_ready");
+    return false;
+  }
+  unsigned epoch = host_pairing_epoch();
+  if (!fingerprint_authorize_prompted(touch_prompt) ||
+      epoch != host_pairing_epoch() || !tud_cdc_connected()) {
+    reply("ERR PIV AUTH no_match");
+    return false;
+  }
+  usb_ccid_touch_begin();
+  reply("OK PIV AUTH");
+  vTaskDelay(pdMS_TO_TICKS(300));
+  return true;
+}
+
 static void usb_reconnect_task(void *argument) {
   (void)argument;
   vTaskDelay(pdMS_TO_TICKS(100));
@@ -503,7 +525,7 @@ static void ota_commit(const char *token) {
   reply(ok ? "OK OTA STAGED power_cycle=required" : "ERR OTA COMMIT");
 }
 
-static void handle_command(void) {
+static bool handle_command(void) {
   if (strcmp(command, "PING") == 0) reply("PONG 6");
   else if (strcmp(command, "STATUS") == 0) status();
   else if (strcmp(command, "LOGS") == 0) touch_pin_hid_send_logs();
@@ -527,6 +549,7 @@ static void handle_command(void) {
   else if (strncmp(command, "FINGER ", 7) == 0) fingerprint_command(command + 7);
   else if (strcmp(command, "PIV CREATE") == 0) piv_create();
   else if (strcmp(command, "PIV OPEN") == 0) piv_open();
+  else if (strcmp(command, "PIV AUTH") == 0) return piv_auth();
   else if (strcmp(command, "RESET FACTORY") == 0) factory_reset();
   else if (strncmp(command, "OTA BEGIN ", 10) == 0) ota_begin(command + 10);
   else if (strncmp(command, "OTA WRITE ", 10) == 0) ota_write(command + 10);
@@ -536,6 +559,7 @@ static void handle_command(void) {
     firmware_update_abort(); clear_ota(); reply("OK OTA ABORT");
   } else if (strncmp(command, "OTA COMMIT ", 11) == 0) ota_commit(command + 11);
   else reply("ERR COMMAND");
+  return false;
 }
 
 void tud_cdc_rx_cb(uint8_t interface) {
@@ -559,13 +583,19 @@ static void console_task(void *arg) {
         if (buffer[i] == '\n') {
           command[command_length] = '\0';
           if (!command_overflow && command_length) {
-            if (strncmp(command, "PW ", 3) == 0 || strncmp(command, "PW2 ", 4) == 0) touch_pin_hid_submit_response(command);
+            if (strncmp(command, "PW ", 3) == 0 || strncmp(command, "PW2 ", 4) == 0 ||
+                strncmp(command, "PW_SKIP ", 8) == 0) touch_pin_hid_submit_response(command);
             else {
               usb_ccid_begin_console_command();
-              handle_command();
+              bool grant_piv = handle_command();
               // Drain replies before an expired PIV window reconnects CDC.
               vTaskDelay(pdMS_TO_TICKS(20));
               usb_ccid_end_console_command();
+              // Re-enumeration clears PIV presence. Grant only after card selection.
+              if (grant_piv) {
+                if (usb_ccid_wait_for_piv()) piv_note_user_presence();
+                else usb_ccid_touch_cancel();
+              }
             }
           } else if (command_overflow) reply("ERR LINE");
           wipe(command, command_length);

@@ -52,6 +52,9 @@ int main(void) {
   }
   char restore_color[] = "LED_IDLE_COLOR 1";
   set_value(restore_color); assert(strcmp(last_reply, "OK SET") == 0);
+  char wake_delay[] = "PIV_WAKE_DELAY 950";
+  set_value(wake_delay); assert(strcmp(last_reply, "OK SET") == 0);
+  assert(device_config_piv_wake_delay_ms() == 950);
   char valid_delay[] = "PIV_DELAY 100";
   set_value(valid_delay); assert(strcmp(last_reply, "OK SET") == 0);
   assert(device_config_piv_delay_ms() == 100 && disk_piv_delay == 100);

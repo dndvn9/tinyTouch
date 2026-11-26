@@ -15,7 +15,8 @@ static int mutexes[128], mutex_count;
 static stored_config_t disk_config;
 static bool have_piv_touch, write_piv_touch, have_piv_delay, write_piv_delay;
 static uint8_t disk_piv_touch, pending_piv_touch;
-static uint16_t disk_piv_delay, pending_piv_delay;
+static uint16_t disk_piv_delay, pending_piv_delay, disk_wake_delay, pending_wake_delay;
+static bool have_wake_delay, write_wake_delay;
 static bool have_config, have_led, stage_led, fail_save;
 static device_options_t disk_options, staged_options;
 static bool have_options, stage_options;
@@ -128,17 +129,27 @@ int nvs_commit(nvs_handle_t handle) {
   if (stage_profiles) { disk_profiles = staged_profiles; have_profiles = true; stage_profiles = false; }
   if (stage_led) { disk_led = pending_led; have_led = true; stage_led = false; }
   if (write_piv_touch) { disk_piv_touch = pending_piv_touch; have_piv_touch = true; write_piv_touch = false; }
+  if (write_wake_delay) { disk_wake_delay = pending_wake_delay; have_wake_delay = true; write_wake_delay = false; }
   if (write_piv_delay) { disk_piv_delay = pending_piv_delay; have_piv_delay = true; write_piv_delay = false; }
   return ESP_OK;
 }
 int nvs_get_u16(nvs_handle_t handle, const char *key, uint16_t *value) {
-  (void)handle; assert(strcmp(key, "piv_delay_ms") == 0);
+  (void)handle;
+  if (strcmp(key, "piv_wake_ms") == 0) {
+    if (!have_wake_delay) return -1;
+    *value = disk_wake_delay; return ESP_OK;
+  }
+  assert(strcmp(key, "piv_delay_ms") == 0);
   if (!have_piv_delay) return -1;
   *value = disk_piv_delay; return ESP_OK;
 }
 int nvs_set_u16(nvs_handle_t handle, const char *key, uint16_t value) {
-  (void)handle; assert(strcmp(key, "piv_delay_ms") == 0);
+  (void)handle;
   if (fail_save) return -1;
+  if (strcmp(key, "piv_wake_ms") == 0) {
+    pending_wake_delay = value; write_wake_delay = true; return ESP_OK;
+  }
+  assert(strcmp(key, "piv_delay_ms") == 0);
   pending_piv_delay = value; write_piv_delay = true; return ESP_OK;
 }
 void nvs_close(nvs_handle_t handle) { if (handle == 2) stage_manual = false; }
@@ -246,6 +257,10 @@ int main(void) {
   fail_save = false;
   assert(device_config_set_piv_delay_ms(0));
   device_config_init(); assert(device_config_piv_delay_ms() == 0);
+  assert(device_config_piv_wake_delay_ms() == 700);
+  assert(device_config_set_piv_wake_delay_ms(1200));
+  assert(!device_config_set_piv_wake_delay_ms(5001));
+  device_config_init(); assert(device_config_piv_wake_delay_ms() == 1200);
   assert(device_config_set_piv_delay_ms(5000));
   device_config_init(); assert(device_config_piv_delay_ms() == 5000);
   disk_piv_delay = 6000;
@@ -323,6 +338,7 @@ int main(void) {
   assert(fingerprint_set_led_mode(DEVICE_LED_ONLY_AUTH));
   assert(device_config_factory_reset()); assert(device_config_led_mode() == DEVICE_LED_ON);
   assert(device_config_piv_delay_ms() == 50 && disk_piv_delay == 50);
+  assert(device_config_piv_wake_delay_ms() == 700 && disk_wake_delay == 700);
   assert(!device_config_piv_touch_enabled());
   device_config_init(); assert(!device_config_piv_touch_enabled());
   disk_piv_touch = 99; device_config_init(); assert(!device_config_piv_touch_enabled());

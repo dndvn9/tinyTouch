@@ -74,6 +74,7 @@ static fingerprint_match_t expected_match = {1, 99};
 static fingerprint_match_t fingerprint_match_captured(bool quiet) {
   assert(quiet && mutex_held); return expected_match;
 }
+static bool fingerprint_take_lift(void) { return false; }
 /* matcher */
 
 static void reset(void) {

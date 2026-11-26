@@ -12,13 +12,22 @@ static bool usb_sensor_probe_pending;
 static TickType_t usb_sensor_probe_at;
 static int touch_at, lift_at, second_touch_at, prompt_at, prompt_until;
 static int retry_count, attempts, matches, begins, cancels;
+static int match_work_ticks, cooldown_ms;
+static bool lift_pending;
 static bool mismatch, sensor_ready;
 static jmp_buf finished;
 
 static TickType_t xTaskGetTickCount(void) { return ticks; }
 static void vTaskDelay(TickType_t delay) {
-  assert(delay > 0); ticks += delay;
+  assert(delay > 0);
+  if ((int)ticks < lift_at && lift_at <= (int)(ticks + delay)) lift_pending = true;
+  ticks += delay;
   if (ticks >= stop_at) longjmp(finished, 1);
+}
+static bool fingerprint_take_lift(void) {
+  bool lifted = lift_pending;
+  lift_pending = false;
+  return lifted;
 }
 static bool fingerprint_present_hint(void) {
   return (int)ticks >= second_touch_at ||
@@ -32,7 +41,7 @@ static void fingerprint_led_service(void) {}
 static bool fingerprint_is_ready(void) { return sensor_ready; }
 static bool fingerprint_recover(void) { sensor_ready = true; return true; }
 static void fingerprint_wait_for_touch(void) { vTaskDelay(1); }
-static int device_config_touch_cooldown_ms(void) { return 50; }
+static int device_config_touch_cooldown_ms(void) { return cooldown_ms; }
 static void touch_pin_hid_log_event(const char *event, int value) { (void)event; (void)value; }
 void usb_ccid_touch_begin(void) { begins++; }
 static void usb_ccid_touch_cancel(void) { cancels++; }
@@ -44,12 +53,14 @@ static bool fingerprint_try_poll_match(fingerprint_match_t *match) {
 }
 static void handle_fingerprint_match(fingerprint_match_t match) {
   assert(match.slot == 1); matches++;
+  if (match_work_ticks) vTaskDelay(match_work_ticks);
 }
 
 /* state */
 /* task */
 
 static void reset(void) {
+  match_work_ticks = 0; cooldown_ms = 50; lift_pending = false;
   ticks = 0; stop_at = 200; touch_at = 10; lift_at = prompt_at = -1;
   second_touch_at = 10000;
   prompt_until = 0; retry_count = attempts = matches = begins = cancels = 0;
@@ -87,6 +98,16 @@ int main(void) {
   // Cooldown and an observed lift allow a subsequent touch to match once.
   reset(); lift_at = 15; second_touch_at = 30; run();
   assert(matches == 2 && attempts == 2);
+  // The lift between touches may be shorter than the remaining cooldown.
+  reset(); lift_at = 12; second_touch_at = 14; run();
+  assert(attempts == 2 && matches == 2);
+  // A release can occur while the first HID operation is still running.
+  reset(); cooldown_ms = 300; match_work_ticks = 35; lift_at = 15;
+  second_touch_at = 40; stop_at = 52; run();
+  assert(matches == 2 && attempts == 2);
+  // A single long hold cannot repeat. After a lift the next held finger works.
+  reset(); stop_at = 4200; lift_at = 3000; second_touch_at = 3002; run();
+  assert(attempts == 2 && matches == 2);
   reset(); sensor_ready = false; run();
   assert(attempts == 1 && matches == 1);
   return 0;

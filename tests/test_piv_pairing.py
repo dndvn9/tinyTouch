@@ -110,6 +110,50 @@ class PivPairingTests(unittest.TestCase):
         self.assertNotIn("PIV pairing with this Mac is complete.", messages)
 
 
+class PivUnpairTests(unittest.TestCase):
+    def setUp(self):
+        def patch(name, **kwargs):
+            return self.enterContext(mock.patch.object(cli, name, **kwargs))
+
+        patch("choose_port", return_value="/dev/test")
+        patch("foreground_session")
+        self.device = {"protocol": "6", "firmware": "test", "piv_id": IDENTITY.lower()}
+        patch("status", return_value=self.device)
+        self.pairings = patch("user_piv_identities", side_effect=[[OTHER_IDENTITY, IDENTITY], [OTHER_IDENTITY]])
+        self.run = patch("run")
+        self.sudo = patch("run_sudo")
+        self.enterContext(mock.patch.dict(cli.os.environ, {"TINYTOUCH_GUI": "1"}))
+        self.user = cli.pwd.getpwuid(cli.os.getuid()).pw_name
+        self.args = cli.parser().parse_args(["unpair", "--port", "/dev/test"])
+
+    def test_gui_requests_admin_only_for_the_selected_identity_and_checks_result(self):
+        self.args.func(self.args)
+        command = self.run.call_args.args[0]
+        self.assertEqual(command[:2], ["/usr/bin/osascript", "-e"])
+        self.assertIn("/usr/sbin/sc_auth unpair -u ", command[2])
+        self.assertIn("with administrator privileges", command[2])
+        self.assertEqual(command[3:], ["--", self.user, IDENTITY])
+        self.assertEqual(self.pairings.call_args_list, [mock.call(self.user)] * 2)
+        self.sudo.assert_not_called()
+
+    def test_unpaired_or_invalid_identity_never_requests_privileges(self):
+        self.pairings.side_effect = [[OTHER_IDENTITY]]
+        self.args.func(self.args)
+        for invalid in ("", OTHER_IDENTITY + " extra"):
+            self.device["piv_id"] = invalid
+            with self.assertRaisesRegex(cli.ToolError, "did not report a PIV identity"):
+                self.args.func(self.args)
+        self.run.assert_not_called()
+        self.sudo.assert_not_called()
+
+    def test_cli_fails_if_macos_still_lists_target_after_unpair(self):
+        self.pairings.side_effect = [[IDENTITY], [IDENTITY]]
+        with mock.patch.dict(cli.os.environ, {"TINYTOUCH_GUI": "0"}):
+            with self.assertRaisesRegex(cli.ToolError, "still lists"):
+                self.args.func(self.args)
+        self.sudo.assert_called_once_with(["/usr/sbin/sc_auth", "unpair", "-u", self.user, "-h", IDENTITY])
+
+
 class UserPivIdentityTests(unittest.TestCase):
     def test_verification_reads_only_the_current_users_registered_hashes(self):
         result = SimpleNamespace(

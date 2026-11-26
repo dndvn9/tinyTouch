@@ -61,6 +61,12 @@ entry has a monotonic millisecond timestamp:
 | `hid_typing` → `hid_typed` | HID delivery and configured pacing, through final release |
 
 `hid_response` means a response arrived; `hid_typing` follows successful verification.
+When a paired helper declines a request because secure input is unavailable, current
+firmware records `hid_input_blocked` and ends the wait. A missing response can still
+take up to 6 seconds. The touch cooldown starts when capture begins. If the finger
+lifts while a HID request is in progress, the next finger can be scanned once the
+request and cooldown finish, provided it is still on the sensor.
+
 Failures end in `hid_failed`. A legacy multi-host fallback is marked
 `hid_legacy_retry`. Logs contain no passwords or key material. The 32-entry ring
 holds only recent activity, so retrieve it shortly after a test.

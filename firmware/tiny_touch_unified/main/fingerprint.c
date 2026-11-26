@@ -29,6 +29,7 @@ static const uint8_t FP_LED_FUNC_STEADY = 3;
 static SemaphoreHandle_t fp_mutex;
 static TaskHandle_t result_led_task;
 static SemaphoreHandle_t touch_signal;
+static bool lift_pending;
 // Protected by fp_mutex, including cancellation by foreground LED commands.
 static bool result_led_pending;
 static bool result_led_visible;
@@ -480,8 +481,21 @@ bool fingerprint_present_hint(void) {
 static void touch_changed(void *arg) {
   (void)arg;
   BaseType_t wake = pdFALSE;
+  if (!finger_present()) {
+    portENTER_CRITICAL_ISR(&sensor_state_lock);
+    lift_pending = true;
+    portEXIT_CRITICAL_ISR(&sensor_state_lock);
+  }
   xSemaphoreGiveFromISR(touch_signal, &wake);
   if (wake) portYIELD_FROM_ISR();
+}
+
+bool fingerprint_take_lift(void) {
+  portENTER_CRITICAL(&sensor_state_lock);
+  bool lifted = lift_pending;
+  lift_pending = false;
+  portEXIT_CRITICAL(&sensor_state_lock);
+  return lifted;
 }
 
 void fingerprint_wait_for_touch(void) {
@@ -573,6 +587,8 @@ bool fingerprint_try_poll_match(fingerprint_match_t *match) {
     // acknowledged "no finger" result permits another capture attempt.
     return !replied || confirm != 0x02;
   }
+  // Discard lifts from before the image used for this match.
+  fingerprint_take_lift();
   *match = fingerprint_match_captured(true);
   schedule_result_led(match->slot != 0);
   fp_give();
@@ -698,6 +714,7 @@ bool fingerprint_authorize_prompted(void (*prompt)(void)) {
     }
     vTaskDelay(pdMS_TO_TICKS(120));
   }
+  fingerprint_take_lift();
   prompted_authorization_active = false;
   return ok;
 }
@@ -907,6 +924,7 @@ rollback:
   (void)cleanup_pending_locked();
 done:
   enrollment_connected = NULL;
+  fingerprint_take_lift();
   prompted_authorization_active = false;
   fp_give();
   return ok;

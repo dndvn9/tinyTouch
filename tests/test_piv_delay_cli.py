@@ -10,6 +10,13 @@ class PivDelayCliTests(unittest.TestCase):
     def device(self):
         return {"firmware": "0.1.31", "protocol": "6", "piv_delay_ms": "50"}
 
+    def test_wake_delay_requires_its_own_status_field(self):
+        with self.assertRaisesRegex(cli.ToolError, "does not support piv_wake_delay_ms"):
+            cli.require_setting_support(self.device(), "piv_wake_delay_ms")
+        self.assertEqual(cli.setting_value("piv_wake_delay_ms", "01000"), "1000")
+        with self.assertRaises(cli.ToolError):
+            cli.setting_value("piv_wake_delay_ms", "5001")
+
     def test_saved_values_are_authorized_and_verified(self):
         for value, expected in (("0", "0"), ("25", "25"), ("50", "50"), ("0100", "100"), ("5000", "5000")):
             with (

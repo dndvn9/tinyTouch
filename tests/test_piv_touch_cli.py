@@ -1,11 +1,76 @@
 """User setting and temporary discovery during PIV pairing."""
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from test_tinytouch_cli import cli
 
 
 class PivTouchCliTests(unittest.TestCase):
+    def test_sudo_askpass_answers_only_named_card(self):
+        with tempfile.TemporaryDirectory() as directory:
+            helper = Path(directory) / "askpass"
+            helper.write_text(cli.PIV_SUDO_ASKPASS)
+            for prompt, accepted in (
+                ("Enter PIN for 'tinyTouch PIV Authentication': ", True),
+                ("Password:", False), ("Enter PIN: ", False),
+                ("Enter PIN for 'Other card': ", False),
+            ):
+                with self.subTest(prompt=prompt):
+                    result = subprocess.run(["/bin/sh", str(helper), prompt], capture_output=True)
+                    self.assertEqual(result.returncode == 0, accepted)
+                    self.assertEqual(result.stdout, b"111111\n" if accepted else b"")
+
+    def test_sudo_checks_identity_and_fingerprint_before_validation(self):
+        args = cli.parser().parse_args(["sudo", "--port", "TT"])
+        identity = "A" * 40
+        device = dict(mode="piv", piv="ready", piv_auth="1", piv_touch_active="on", piv_id=identity)
+        self.enterContext(mock.patch.object(cli.sys, "platform", "darwin"))
+        self.enterContext(mock.patch.object(cli.sys.stdin, "isatty", return_value=True))
+        self.enterContext(mock.patch.object(cli, "foreground_session"))
+        self.enterContext(mock.patch.object(cli, "status", return_value=device))
+        registered = self.enterContext(mock.patch.object(cli, "user_piv_identities", return_value=[]))
+        seen = self.enterContext(mock.patch.object(cli, "paired_piv_identities", return_value=[identity]))
+        touch = self.enterContext(mock.patch.object(cli, "serial_command"))
+        sudo = self.enterContext(mock.patch.object(cli.subprocess, "run"))
+        with self.assertRaisesRegex(cli.ToolError, "Pair this device"):
+            cli.command_sudo(args)
+        touch.assert_not_called()
+        registered.return_value = [identity]
+        touch.side_effect = cli.ToolError("no_match")
+        with self.assertRaisesRegex(cli.ToolError, "no_match"):
+            cli.command_sudo(args)
+        seen.assert_not_called()
+        sudo.assert_not_called()
+        touch.side_effect = None
+        seen.return_value = [identity, "B" * 40]
+        with self.assertRaisesRegex(cli.ToolError, "other paired smart card"):
+            cli.command_sudo(args)
+        sudo.assert_not_called()
+        seen.return_value = [identity]
+        sudo.return_value = subprocess.CompletedProcess(["/usr/bin/sudo", "-k"], 1)
+        with self.assertRaisesRegex(cli.ToolError, "timestamp"):
+            cli.command_sudo(args)
+        sudo.assert_called_once_with(["/usr/bin/sudo", "-k"], check=False)
+        sudo.reset_mock()
+
+        def validate(command, check, env=None):
+            if command == ["/usr/bin/sudo", "-k"]:
+                return subprocess.CompletedProcess(command, 0)
+            self.assertEqual(command, ["/usr/bin/sudo", "-A", "-v"])
+            self.assertTrue(Path(env["SUDO_ASKPASS"]).is_file())
+            self.assertNotIn("SUDO_PROMPT", env)
+            return subprocess.CompletedProcess(command, 0)
+        sudo.side_effect = validate
+        cli.command_sudo(args)
+        self.assertEqual([call.args[0] for call in sudo.call_args_list], [
+            ["/usr/bin/sudo", "-k"], ["/usr/bin/sudo", "-A", "-v"],
+        ])
+        self.assertFalse(Path(sudo.call_args.kwargs["env"]["SUDO_ASKPASS"]).exists())
+        self.assertEqual(touch.call_args.args, ("TT", "PIV AUTH"))
+
     def test_setting_saves_verifies_and_requests_reconnect(self):
         for state, value in (("on", 1), ("off", 0)):
             with (

@@ -929,6 +929,9 @@ def serve_port(
                             line, pending_event, proof_expected = pending_event, "", ""
                             if not secure_keyboard_entry() or screen_state() not in {"LOCKED", "SECURE"}:
                                 diagnostic("protocol.event_rejected", level="warning", reason="secure_input_required")
+                                nonce = line.split()[1]
+                                tag = mac_hex(pairing_key, "PW_SKIP|" + nonce)
+                                ser.write(f"PW_SKIP {nonce} {tag}\n".encode("ascii"))
                                 continue
                         elif line.startswith(("EV ", "EV2 ")):
                             event = parse_event(line, pairing_key)

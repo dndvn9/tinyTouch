@@ -15,6 +15,7 @@ import os
 import platform
 import plistlib
 import pty
+import pwd
 import re
 import select
 import secrets
@@ -22,6 +23,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import textwrap
 import tty
@@ -162,10 +164,15 @@ class SettingSpec:
         return value
 
 
+PIV_DELAY_SETTINGS = {"piv_delay_ms", "piv_wake_delay_ms"}
+
+
 # One catalog drives validation, command help, current values and menu prompts.
 SETTINGS = {
     "mode": SettingSpec("MODE", "Device mode", "Select HID password entry or PIV smart card authentication. Reconnect the device after changing the mode.", "piv", choices={"piv": 0, "hid": 1}),
     "led": SettingSpec("LED", "Sensor lighting", "Enable all sensor lighting, disable it, or show authentication results only.", "on", choices={"off": 0, "on": 1, "only-auth": 2}),
+    "piv_touch": SettingSpec("PIV_TOUCH", "Touch-activated PIV", "Present the smart card on a fingerprint match. Reconnect after changing this setting.", "off", choices={"off": 0, "on": 1}),
+    "piv_wake_delay_ms": SettingSpec("PIV_WAKE_DELAY", "PIV wake delay (ms)", "Delay between waking the display and presenting the smart card.", "700", 0, 5000),
     "piv_delay_ms": SettingSpec("PIV_DELAY", "PIV PIN delay (ms)", "Delay before automatic PIN entry after the smart card is ready.", "50", 0, 5000),
     "typing_delay_ms": SettingSpec("TYPE_DELAY", "Typing delay (ms)", "Set the delay after each HID key press and release.", "1", 1, 100),
     "submit_enter": SettingSpec("SUBMIT_ENTER", "Submit Enter", "Press Enter after typing the password or the automatic PIV PIN.", "on", choices={"off": 0, "on": 1}),
@@ -202,8 +209,8 @@ def setting_name(value: str) -> str:
 def setting_value(name: str, value: str) -> str:
     spec = SETTINGS[name]
     text = value.strip().lower()
-    if name == "piv_delay_ms" and (not text.isascii() or not text.isdecimal() or not 0 <= int(text) <= 5000):
-        raise ToolError("piv_delay_ms must be an integer from 0 to 5000 milliseconds.")
+    if name in PIV_DELAY_SETTINGS and (not text.isascii() or not text.isdecimal() or not 0 <= int(text) <= 5000):
+        raise ToolError(f"{name} must be an integer from 0 to 5000 milliseconds.")
     if spec.choices:
         aliases = {"true": "on", "false": "off", "yes": "on", "no": "off", "magenta": "purple", "breathing": "breathe"}
         text = aliases.get(text, text)
@@ -2006,11 +2013,33 @@ def command_piv_touch(args: argparse.Namespace) -> None:
 def command_config(args: argparse.Namespace) -> None:
     if getattr(args, "json", False) and args.value is not None:
         raise ToolError("Use --json when reading settings or running 'config list'. Omit --json when changing a setting.")
+    if args.name == "editor":
+        if args.value is not None:
+            raise ToolError("'config editor' only reads device settings.")
+        port = choose_port(args.port)
+        with foreground_session(port):
+            device = status(port)
+            protocol6(device)
+        rows = []
+        for name, spec in SETTINGS.items():
+            if name not in device or (spec.capability and device.get(spec.capability) != "1"):
+                continue
+            choices = list(spec.choices or ())
+            if name == "led":
+                if device.get("led_only_auth") != "1":
+                    choices.remove("only-auth")
+                if "led_control" not in device:
+                    choices.remove("off")
+            rows.append({"id": name, "label": spec.label, "description": spec.description,
+                         "value": spec.decode(device[name]), "choices": choices,
+                         "minimum": spec.minimum, "maximum": spec.maximum})
+        say(json.dumps(rows))
+        return
     if args.name == "list":
         if args.value is not None:
             raise ToolError("'config list' does not accept a value. Run 'tinytouch config NAME VALUE' to change a setting.")
         if getattr(args, "json", False):
-            say(json.dumps({name: {"default": spec.default, "values": list(spec.choices) if spec.choices else {"minimum": spec.minimum, "maximum": spec.maximum}, "description": spec.description, "requires_new_firmware": bool(spec.capability)} for name, spec in SETTINGS.items()}, indent=2))
+            say(json.dumps({name: {"default": spec.default, "values": list(spec.choices) if spec.choices else {"minimum": spec.minimum, "maximum": spec.maximum}, "description": spec.description, "requires_new_firmware": bool(spec.capability) or name in PIV_DELAY_SETTINGS} for name, spec in SETTINGS.items()}, indent=2))
             return
         for name, spec in SETTINGS.items():
             say(f"{name}: {spec.allowed()} (default: {spec.default})")
@@ -2035,6 +2064,8 @@ def command_config(args: argparse.Namespace) -> None:
     value = setting_value(name, args.value)
     if name == "mode":
         command_mode(argparse.Namespace(mode=SETTINGS[name].decode(value), port=args.port))
+    elif name == "piv_touch":
+        command_piv_touch(argparse.Namespace(state=SETTINGS[name].decode(value), port=args.port))
     elif name == "led":
         command_led(argparse.Namespace(state=SETTINGS[name].decode(value), port=args.port))
     else:
@@ -2043,8 +2074,8 @@ def command_config(args: argparse.Namespace) -> None:
 
 
 def require_setting_support(device: dict[str, str], name: str) -> None:
-    if name == "piv_delay_ms" and "piv_delay_ms" not in device:
-        raise ToolError("This firmware does not support configurable PIV delay. Update its firmware first.")
+    if name in PIV_DELAY_SETTINGS and name not in device:
+        raise ToolError(f"This firmware does not support {name}. Update its firmware first.")
     capability = SETTINGS[name].capability
     if capability and device.get(capability) != "1":
         raise ToolError(f"This firmware does not support {name}. Run 'tinytouch update' to install firmware 0.1.34-dev.1 or later. Then unplug and reconnect tinyTouch.")
@@ -2064,7 +2095,7 @@ def apply_settings(explicit_port: str | None, values: dict[str, str]) -> None:
             for name, value in normalized.items():
                 serial_command(port, f"SET {SETTINGS[name].wire} {value}", timeout=5)
                 applied.append(name)
-            if device.get("config_values") == "1" or "piv_delay_ms" in normalized:
+            if device.get("config_values") == "1" or PIV_DELAY_SETTINGS.intersection(normalized):
                 fresh_status(port, normalized)
         except ToolError:
             if applied:
@@ -2554,10 +2585,10 @@ def paired_piv_identities() -> list[str]:
     return piv_identities()[0]
 
 
-def user_piv_identities() -> list[str]:
+def user_piv_identities(user: str | None = None) -> list[str]:
     """Return smart-card identities registered to the current Mac user."""
     result = subprocess.run(
-        ["sc_auth", "list", "-u", getpass.getuser()],
+        ["sc_auth", "list", "-u", user or getpass.getuser()],
         check=False,
         text=True,
         capture_output=True,
@@ -2570,6 +2601,87 @@ def user_piv_identities() -> list[str]:
             r"(?m)^Hash:[ \t]+([0-9A-Fa-f]{40})\b", result.stdout
         )
     ]
+
+
+# macOS asks for this public transport PIN after selecting the card. The
+# private-key operation still requires a fingerprint match on the device.
+PIV_SUDO_ASKPASS = """#!/bin/sh
+case "${1% }" in
+    "Enter PIN for 'tinyTouch PIV Authentication':") printf '%s\\n' 111111 ;;
+    *) exit 1 ;;
+esac
+"""
+
+
+def command_sudo(args: argparse.Namespace) -> None:
+    if sys.platform != "darwin" or not sys.stdin.isatty():
+        raise ToolError("Run tinytouch sudo in a local macOS terminal.")
+    port = choose_port(args.port)
+    with foreground_session(port):
+        device = status(port)
+        if device.get("piv_auth") != "1":
+            raise ToolError("Update tinyTouch firmware to a build supporting PIV AUTH.")
+        if device.get("mode") != "piv" or device.get("piv_touch_active") != "on":
+            raise ToolError("Select PIV mode, enable piv-touch, and reconnect tinyTouch.")
+        identity = device.get("piv_id", "").upper()
+        if device.get("piv") != "ready" or identity not in user_piv_identities():
+            raise ToolError("Pair this device to your macOS account with tinytouch pair.")
+        serial_command(port, "PIV AUTH", timeout=15,
+                       touch_prompt="Touch tinyTouch once to authenticate sudo in this terminal.")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        paired = {item.upper() for item in paired_piv_identities()}
+        if identity in paired:
+            if len(paired) != 1:
+                raise ToolError("Disconnect the other paired smart card and try again.")
+            break
+        time.sleep(0.15)
+    else:
+        raise ToolError("macOS did not discover the paired tinyTouch after the touch.")
+
+    # Keep the caller's tty for the sudo timestamp. Askpass answers only the
+    # named PIV challenge and declines an account-password fallback.
+    with tempfile.TemporaryDirectory(prefix="tinytouch-sudo-") as directory:
+        askpass = Path(directory) / "askpass"
+        askpass.write_text(PIV_SUDO_ASKPASS, encoding="ascii")
+        askpass.chmod(0o700)
+        env = {**os.environ, "SUDO_ASKPASS": str(askpass), "LC_ALL": "C"}
+        env.pop("SUDO_PROMPT", None)
+        # -k together with -v would suppress the refreshed timestamp as well.
+        if subprocess.run(["/usr/bin/sudo", "-k"], check=False).returncode:
+            raise ToolError("Could not invalidate the previous sudo timestamp.")
+        result = subprocess.run(["/usr/bin/sudo", "-A", "-v"], env=env, check=False)
+    if result.returncode:
+        raise ToolError("sudo did not validate the session. Check the smart-card pairing and sudo PAM configuration.")
+    say("sudo is ready in this terminal.")
+
+
+def command_unpair(args: argparse.Namespace) -> None:
+    port = choose_port(args.port)
+    with foreground_session(port):
+        device = status(port)
+        protocol6(device)
+        identity = device.get("piv_id", "").upper()
+    if not re.fullmatch(r"[A-F0-9]{40}", identity):
+        raise ToolError("This device did not report a PIV identity. No pairing was removed.")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    if identity not in user_piv_identities(user):
+        say(f"This device has no PIV pairing with {user} on this Mac.")
+        return
+    if os.environ.get("TINYTOUCH_GUI") == "1":
+        script = (
+            'on run argv\n'
+            'do shell script "/usr/sbin/sc_auth unpair -u " & quoted form of (item 1 of argv) '
+            '& " -h " & quoted form of (item 2 of argv) with administrator privileges\n'
+            'end run'
+        )
+        run(["/usr/bin/osascript", "-e", script, "--", user, identity],
+            capture_output=True, text=True)
+    else:
+        run_sudo(["/usr/sbin/sc_auth", "unpair", "-u", user, "-h", identity])
+    if identity in user_piv_identities(user):
+        raise ToolError(f"macOS still lists this PIV pairing for {user}.")
+    say(f"Removed the PIV pairing for this device from {user} on this Mac.")
 
 
 def install_piv_screen_helper() -> None:
@@ -3236,7 +3348,7 @@ def parser() -> argparse.ArgumentParser:
                             formatter_class=argparse.RawDescriptionHelpFormatter,
                             description="With no arguments, show the current settings. Use 'list' to list settings without connecting a device. Use NAME to read a setting. Use NAME VALUE to change it.",
                             epilog=config_help + "\n\nExamples:\n  tinytouch config --json\n  tinytouch config led_idle_color purple\n  tinytouch config submit_enter off\n  tinytouch config piv_auto_type off\n  tinytouch config typing_delay_ms 7")
-    config.add_argument("name", nargs="?", help="Select a setting name, 'show', or 'list'.")
+    config.add_argument("name", nargs="?", help="Select a setting name, 'show', 'list', or 'editor'.")
     config.add_argument("value", nargs="?", help="Set a new value. Omit the value to read the current setting.")
     config.add_argument("--json", action="store_true", help="Show current values as JSON.")
     config.add_argument("--port", default=argparse.SUPPRESS, help="Use this USB serial path instead of the global --port value.")
@@ -3326,6 +3438,12 @@ def parser() -> argparse.ArgumentParser:
     pair = sub.add_parser("pair", help="Pair the PIV identity with the current macOS user.")
     pair.add_argument("--port", default=argparse.SUPPRESS, help="Use this USB serial path instead of the global --port value.")
     pair.set_defaults(func=command_pair)
+    sudo = sub.add_parser("sudo", help="Validate sudo in this terminal with a tinyTouch PIV touch.")
+    sudo.add_argument("--port", default=argparse.SUPPRESS, help="Select the tinyTouch device.")
+    sudo.set_defaults(func=command_sudo)
+    unpair = sub.add_parser("unpair", help="Remove this device's PIV pairing from the current macOS account.")
+    unpair.add_argument("--port", default=argparse.SUPPRESS, help="Select the tinyTouch device.")
+    unpair.set_defaults(func=command_unpair)
     hid_smoke = sub.add_parser("hid-smoke", help="Test serial communication and encrypted HID helper replies with a simulated device.")
     hid_smoke.set_defaults(func=command_hid_smoke)
     enroll_demo = sub.add_parser("enroll-demo", help="Preview fingerprint enrollment without connecting a device.")

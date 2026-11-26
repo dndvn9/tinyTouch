@@ -17,6 +17,7 @@ points. `tinytouch config` displays saved values beside defaults.
 |---|---|---|---|
 | `mode` | `piv` | `piv`, `hid` | Smart card authentication or password entry; requires reconnect |
 | `led` | `on` | `on`, `off`, `only-auth` | All lighting, no lighting, or authentication feedback only |
+| `piv_wake_delay_ms` | `700` | 0–5000 ms | Delay between the display wake keystroke and PIV card presentation |
 | `piv_delay_ms` | `50` | 0–5000 ms | Delay before automatic PIV PIN entry |
 | `typing_delay_ms` | `1` | 1–100 ms | Delay after each HID key press and release |
 | `submit_enter` | `on` | `on`/`off`, `1`/`0` | Press Enter after typing the password or automatic PIV PIN |
@@ -51,6 +52,7 @@ blob; missing or invalid extra preferences use defaults without rewriting creden
 | Sensor lighting | On | Off, on, or authentication feedback only |
 | Mode | PIV | PIV or HID |
 | Touch-activated PIV | Off | Off or on |
+| PIV delay after display wake | 700 ms | 0–5000 ms |
 | PIV delay before PIN entry | 50 ms | 0–5000 ms |
 | Submit Enter after HID password | On | Off or on |
 | HID typing delay | 1 ms | 1–100 ms |
@@ -120,8 +122,11 @@ repeats every 2 seconds while the bus stays suspended. If the Mac resets or
 reconnects USB as it wakes, tinyTouch continues on the new connection, so the
 same touch still unlocks. tinyTouch
 presses and releases left Shift even if the card is already visible, since
-the display can sleep independently of USB. One second later it exposes the
-card. macOS can discover it at any point during the 20-second touch window.
+the display can sleep independently of USB. On firmware reporting
+`piv_wake_delay_ms`, the device waits 700 ms by default before presenting the
+card. The device uses a high-resolution timer for this minimum delay, including
+values below 10 ms. Adjust it with `tinytouch config piv_wake_delay_ms 1000`.
+macOS can discover the card at any point during the 20-second touch window.
 Any reconnect requested by USB resume takes place at that point so macOS
 can select the card and unlock with the same touch. A host that declines remote
 wake needs to be woken separately. The device log records a completed wake
@@ -178,7 +183,8 @@ tinytouch config piv_delay_ms 25
 The range is 0–5000 ms. Fingerprint approval is required. The setting persists
 across reconnects and applies to the next touch login without a reboot.
 `tinytouch status` reports the saved value as `piv_delay_ms`.
-The scheduler checks the delay in 10 ms ticks. Existing saved delays are
+With `piv_auto_type` off, the device grants presence as soon as the card is ready.
+With automatic entry on, the scheduler checks the PIN delay in 10 ms ticks. Existing saved delays are
 retained when firmware is updated.
 
 The device cannot confirm when macOS finishes switching the login field. Test

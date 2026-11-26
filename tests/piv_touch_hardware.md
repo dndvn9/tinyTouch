@@ -28,6 +28,8 @@ automatic entry until release within the card window.
    the field stays empty, then lift and confirm exactly one unlock.
    Repeat and keep holding until the 20-second card window expires. Confirm
    the card hides and lifting produces no keystrokes. Touch again to retry.
+   With a longer touch cooldown, briefly lift and re-touch during cooldown.
+   Confirm the next finger matches once after cooldown and unlocks on release.
 7. Disable the option, reconnect, and confirm continuous PIV visibility. Switch
    to HID with the option saved on and confirm normal helper authentication.
 8. With the option active, pair on a second Mac. Pause over 60 seconds at the

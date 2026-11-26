@@ -244,6 +244,7 @@ JSON contains:
 | `led_only_auth` | `1` when authentication-only lighting is supported (firmware 0.1.30+) |
 | `piv_touch` | Saved touch activation preference: `on` or `off` (firmware 0.1.30+) |
 | `piv_touch_active` | Touch activation setting applied at boot: `on` or `off` |
+| `piv_wake_delay_ms` | Saved delay between the display wake keystroke and PIV card presentation, in milliseconds |
 | `piv_delay_ms` | Saved delay before PIN entry after PIV selection and USB/HID readiness, in milliseconds |
 | `piv_visible` | Whether USB currently exposes the smart-card interface: `yes` or `no` |
 | `sensor` | `ready` or `offline` after a live UART probe |
@@ -350,6 +351,24 @@ identity for discovery and renews the setup window before pairing.
 If macOS cannot enable automatic Keychain unlock, the CLI preserves the verified
 pairing and reports that the next PIV login needs your Mac password for Keychain.
 
+## `sudo`
+
+Run `tinytouch sudo` in a local macOS terminal and touch the sensor at the
+prompt. The selected device must run firmware supporting `PIV AUTH`, have
+touch-activated PIV enabled and be paired with the current account. The command
+makes the card available for a short authentication window, clears the previous
+sudo timestamp in the calling terminal and runs `/usr/bin/sudo -A -v`. The PIN helper answers only the
+named tinyTouch smart-card prompt. macOS needs the smart-card PAM module for
+sudo. Standard sudo timestamp policy determines how long validation lasts.
+
+Use a separate touch to wake and unlock a locked Mac. After unlocking, run
+`tinytouch sudo`, touch the sensor when prompted, then run `sudo -n whoami`
+in the same terminal. The expected output is `root`.
+
+## `unpair`
+
+Run `tinytouch unpair [--port PATH]` or select **Mac Setup & Authentication → Remove PIV pairing…** in the Manager. Connect the tinyTouch whose pairing you want to remove. The command reads its PIV identity, requests macOS administrator approval if it is paired with your account, and verifies its removal. Fingerprints, device keys and pairings on other Macs are preserved.
+
 ## `uninstall`
 
 ```sh
@@ -423,6 +442,8 @@ latest stable release.
 
 ## `config`
 
+In the Manager, select **Device & Firmware → Device settings…**, choose a setting, and edit its saved value. **Save setting** prompts for an enrolled finger and reads the device back. The editor displays the options and numeric limits supported by the connected firmware.
+
 ```text
 tinytouch config [show] [--json] [--port PATH]
 tinytouch config list [--json]
@@ -461,12 +482,13 @@ or an update instruction. The CLI does not substitute defaults for missing value
 | Name | Range | Default | Effect |
 |---|---:|---:|---|
 | `typing_delay_ms` | 1–100 | 1 | Delay after HID key press and release |
+| `piv_wake_delay_ms` | 0–5000 | 700 | Delay from the display wake keystroke to PIV card presentation |
 | `piv_delay_ms` | 0–5000 | 50 | Delay before touch-login PIN entry after PIV selection and USB/HID readiness |
 | `submit_enter` | 0 or 1 | 1 | Type Enter after the HID password |
 | `touch_cooldown_ms` | 100–5000 | 800 | Minimum interval between touch actions |
 
-`STATUS` reports `piv_delay_ms`, so the CLI verifies that setting after saving it.
-It applies to the next touch login without reconnecting. The other settings are also returned by `STATUS` and verified after saving.
+The CLI checks `STATUS` for support before changing either PIV delay and verifies
+the saved value. Both apply to the next touch login without reconnecting. The other settings are also returned by `STATUS` and verified after saving.
 
 ## Developer commands
 

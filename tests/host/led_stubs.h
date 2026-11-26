@@ -18,6 +18,8 @@ typedef struct { int baud_rate, data_bits, parity, stop_bits, flow_ctrl, source_
 #define portMAX_DELAY UINT32_MAX
 #define pdMS_TO_TICKS(ms) (ms)
 #define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL_ISR(lock) portENTER_CRITICAL(lock)
+#define portEXIT_CRITICAL_ISR(lock) portEXIT_CRITICAL(lock)
 #define portENTER_CRITICAL(lock) ((void)(lock))
 #define portEXIT_CRITICAL(lock) ((void)(lock))
 #define configASSERT assert

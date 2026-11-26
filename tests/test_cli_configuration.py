@@ -61,6 +61,28 @@ class ConfigurationTests(unittest.TestCase):
         self.unlock.assert_not_called()
         self.command.assert_not_called()
 
+    def test_editor_uses_reported_values_limits_and_supported_choices(self):
+        self.mock_device()
+        self.device.update(touch_cooldown_ms="300", custom_config="0", led_only_auth="0")
+        self.device.pop("piv_wake_delay_ms")
+        self.invoke(["config", "editor"])
+        rows = {row["id"]: row for row in json.loads(self.output.getvalue())}
+        cooldown = rows["touch_cooldown_ms"]
+        self.assertEqual((cooldown["value"], cooldown["minimum"], cooldown["maximum"]),
+                         ("300", 100, 5000))
+        self.assertEqual(rows["led"]["choices"], ["on"])
+        self.assertNotIn("led_idle_color", rows)
+        self.assertNotIn("piv_wake_delay_ms", rows)
+        self.unlock.assert_not_called()
+        self.command.assert_not_called()
+
+    def test_editor_piv_touch_save_uses_existing_authorized_command(self):
+        self.mock_device()
+        self.invoke(["config", "piv_touch", "on"])
+        self.unlock.assert_called_once()
+        self.command.assert_called_once_with("port", "SET PIV_TOUCH 1", timeout=5)
+        self.verify.assert_called_once_with("port", {"piv_touch": "on"})
+
     def test_single_setting_read_returns_its_saved_value(self):
         self.mock_device()
         self.device["touch_cooldown_ms"] = "900"
@@ -77,7 +99,8 @@ class ConfigurationTests(unittest.TestCase):
                 self.invoke(["config", name, setting.default])
                 value = cli.setting_value(name, setting.default)
                 self.command.assert_called_once_with("port", f"SET {setting.wire} {value}", timeout=5)
-                self.verify.assert_called_once_with("port", {name: value})
+                reported = setting.decode(value) if name == "piv_touch" else value
+                self.verify.assert_called_once_with("port", {name: reported})
                 self.session.assert_called_once_with("port")
 
     def test_invalid_names_and_values_fail_before_device_access(self):

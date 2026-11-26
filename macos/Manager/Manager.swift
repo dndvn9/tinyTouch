@@ -30,10 +30,24 @@ struct Device: Hashable, Identifiable {
     }
 }
 
+struct DeviceSetting: Decodable, Identifiable {
+    let id, label, description, value: String
+    let choices: [String]
+    let minimum, maximum: Int
+
+    func accepts(_ input: String) -> Bool {
+        if !choices.isEmpty { return choices.contains(input) }
+        guard !input.isEmpty, input.utf8.allSatisfy({ (48...57).contains($0) }),
+              let number = Int(input) else { return false }
+        return number >= minimum && number <= maximum
+    }
+}
+
 @MainActor
 final class Controller: ObservableObject {
     @Published var devices = [Device]()
     @Published var selected = ""
+    @Published var settings = [DeviceSetting]()
     @Published var output = ""
     @Published var busy = false
     @Published var activeLabel = ""
@@ -105,7 +119,15 @@ final class Controller: ObservableObject {
         }
     }
 
-    func run(_ arguments: [String], label: String? = nil) {
+    func readSettings(after saving: String = "") {
+        settings = []
+        run(["config", "editor"], label: "Reading device settings…") { response in
+            self.settings = try JSONDecoder().decode([DeviceSetting].self, from: Data(response.utf8))
+            self.output = self.settings.isEmpty ? "No settings reported by this firmware." : saving
+        }
+    }
+
+    func run(_ arguments: [String], label: String? = nil, onSuccess: ((String) throws -> Void)? = nil) {
         guard !busy, let device = selectedDevice else { return }
         let backend = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/cli/tinytouch")
         guard FileManager.default.isExecutableFile(atPath: backend.path) else {
@@ -151,6 +173,13 @@ final class Controller: ObservableObject {
                     self.lastExitStatus = status
                     self.busy = false
                     self.refresh()
+                    if status == 0, self.selectedDevice == device {
+                        do { try onSuccess?(self.output) }
+                        catch {
+                            self.output = "Could not read the device settings. " + error.localizedDescription
+                            self.lastExitStatus = 1
+                        }
+                    }
                 }
             }
         } catch {
@@ -158,6 +187,97 @@ final class Controller: ObservableObject {
             lastExitStatus = 1
             busy = false
         }
+    }
+}
+
+private struct DeviceSettingsView: View {
+    @ObservedObject var manager: Controller
+    let device: Device
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection: String?
+    @State private var draft = ""
+
+    private var current: DeviceSetting? {
+        manager.settings.first { $0.id == selection }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading) {
+                    Text("Device settings").font(.title2.bold())
+                    Text(device.id).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Reload") { manager.readSettings() }.disabled(manager.busy)
+            }
+            if !manager.settings.isEmpty {
+                HStack(alignment: .top, spacing: 18) {
+                    List(manager.settings, selection: $selection) { setting in
+                        Text(setting.label).tag(setting.id)
+                    }
+                    .frame(width: 220)
+                    .disabled(manager.busy)
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let current {
+                            Text(current.label).font(.headline)
+                            Text(current.description).foregroundStyle(.secondary)
+                            if current.choices.isEmpty {
+                                TextField(current.label, text: $draft).textFieldStyle(.roundedBorder)
+                                    .accessibilityLabel(current.label)
+                                Text("Allowed range: \(current.minimum)–\(current.maximum)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Picker(current.label, selection: $draft) {
+                                    ForEach(current.choices, id: \.self) { Text($0).tag($0) }
+                                }
+                                .labelsHidden()
+                            }
+                            Text("Saved value: \(current.value)").font(.callout)
+                            Button("Save setting") {
+                                manager.run(["config", current.id, draft], label: "Saving \(current.label)…") { response in
+                                    manager.readSettings(after: response.trimmingCharacters(in: .whitespacesAndNewlines))
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(draft == current.value || !current.accepts(draft))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .disabled(manager.busy)
+                }
+            }
+            if manager.busy {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(manager.activeLabel)
+                }
+            }
+            if manager.lastExitStatus != nil && !manager.output.isEmpty && !manager.busy {
+                ScrollView { Text(manager.output).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+                    .frame(maxHeight: 72)
+            } else if manager.busy && manager.activeLabel.hasPrefix("Saving") {
+                Text("Touch the sensor with an enrolled finger when prompted.").font(.callout)
+            }
+            Spacer(minLength: 0)
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(manager.busy)
+            }
+        }
+        .padding(20)
+        .frame(width: 650, height: 465)
+        .onAppear { manager.readSettings() }
+        .onChange(of: selection) { _ in draft = current?.value ?? "" }
+        .onReceive(manager.$settings) { rows in
+            if !rows.isEmpty {
+                let row = rows.first { $0.id == selection } ?? rows[0]
+                selection = row.id
+                draft = row.value
+            }
+        }
+        .onChange(of: manager.selectedDevice) { if $0 != device { dismiss() } }
+        .interactiveDismissDisabled(manager.busy)
     }
 }
 
@@ -208,6 +328,7 @@ private struct SectionCard<Content: View>: View {
 
 struct ManagerView: View {
     @StateObject private var manager = Controller()
+    @State private var settingsDevice: Device?
 
     private var trimmedHost: String {
         manager.host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -246,6 +367,9 @@ struct ManagerView: View {
         .padding(20)
         .frame(minWidth: 740, minHeight: 540)
         .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(item: $settingsDevice) { device in
+            DeviceSettingsView(manager: manager, device: device)
+        }
         .onAppear { manager.startMonitoring() }
         .onDisappear { manager.stopMonitoring() }
         .alert(manager.confirm, isPresented: Binding(get: { !manager.confirm.isEmpty }, set: { if !$0 { manager.confirm = "" } })) {
@@ -394,6 +518,12 @@ struct ManagerView: View {
                     }
                 }
             }
+            Button(role: .destructive) {
+                manager.confirmedAction = ["unpair"]
+                manager.confirm = "Remove the PIV pairing for \(manager.selected) from your account on this Mac?"
+            } label: {
+                Label("Remove PIV pairing…", systemImage: "person.crop.circle.badge.minus")
+            }
         }
     }
 
@@ -493,6 +623,12 @@ struct ManagerView: View {
                 } label: {
                     Label("Event logs", systemImage: "doc.text.magnifyingglass")
                 }
+            }
+
+            Button {
+                settingsDevice = manager.selectedDevice
+            } label: {
+                Label("Device settings…", systemImage: "slider.horizontal.3")
             }
 
             Button {

@@ -12,6 +12,7 @@
 #define CONFIG_KEY "config"
 #define CONFIG_VERSION 6
 #define PIV_DELAY_DEFAULT_MS 50
+#define PIV_WAKE_DELAY_DEFAULT_MS 700
 #define PIV_DELAY_MAX_MS 5000
 
 typedef struct {
@@ -48,6 +49,7 @@ static bool valid_options(const device_options_t *value) {
          (effect == 1 || effect == 2 || effect == 3 || effect == 5 || effect == 6);
 }
 static bool piv_touch_enabled;
+static uint16_t piv_wake_delay_ms = PIV_WAKE_DELAY_DEFAULT_MS;
 static uint16_t piv_delay_ms = PIV_DELAY_DEFAULT_MS;
 
 static void lock(void) { assert(xSemaphoreTake(config_mutex, portMAX_DELAY) == pdTRUE); }
@@ -128,6 +130,10 @@ void device_config_init(void) {
       nvs_get_u8(handle, "piv_touch", &stored_piv_touch) == ESP_OK &&
       stored_piv_touch == 1;
   // Store timing separately so upgrades retain the existing configuration blob.
+  uint16_t stored_wake_delay;
+  piv_wake_delay_ms = PIV_WAKE_DELAY_DEFAULT_MS;
+  if (loaded_ok && nvs_get_u16(handle, "piv_wake_ms", &stored_wake_delay) == ESP_OK &&
+      stored_wake_delay <= PIV_DELAY_MAX_MS) piv_wake_delay_ms = stored_wake_delay;
   uint16_t stored_piv_delay = PIV_DELAY_DEFAULT_MS;
   piv_delay_ms = PIV_DELAY_DEFAULT_MS;
   if (loaded_ok && nvs_get_u16(handle, "piv_delay_ms", &stored_piv_delay) == ESP_OK &&
@@ -239,6 +245,7 @@ bool device_config_set_led_mode(device_led_mode_t value) {
 bool device_config_factory_reset(void) {
   if (!device_config_set_led_mode(DEVICE_LED_ON)) return false;
   if (!device_config_set_piv_touch_enabled(false)) return false;
+  if (!device_config_set_piv_wake_delay_ms(PIV_WAKE_DELAY_DEFAULT_MS)) return false;
   if (!device_config_set_piv_delay_ms(PIV_DELAY_DEFAULT_MS)) return false;
   lock();
   stored_config_t candidate; defaults(&candidate);
@@ -319,17 +326,29 @@ uint16_t device_config_piv_delay_ms(void) {
   lock(); uint16_t value = piv_delay_ms; unlock(); return value;
 }
 
-bool device_config_set_piv_delay_ms(uint16_t value) {
+uint16_t device_config_piv_wake_delay_ms(void) {
+  lock(); uint16_t value = piv_wake_delay_ms; unlock(); return value;
+}
+
+static bool set_piv_delay(const char *key, uint16_t *current, uint16_t value) {
   if (value > PIV_DELAY_MAX_MS) return false;
   lock();
   nvs_handle_t handle;
   esp_err_t result = nvs_open(CONFIG_NAMESPACE, NVS_READWRITE, &handle);
   if (result == ESP_OK) {
-    result = nvs_set_u16(handle, "piv_delay_ms", value);
+    result = nvs_set_u16(handle, key, value);
     if (result == ESP_OK) result = nvs_commit(handle);
     nvs_close(handle);
   }
-  if (result == ESP_OK) piv_delay_ms = value;
+  if (result == ESP_OK) *current = value;
   unlock();
   return result == ESP_OK;
+}
+
+bool device_config_set_piv_delay_ms(uint16_t value) {
+  return set_piv_delay("piv_delay_ms", &piv_delay_ms, value);
+}
+
+bool device_config_set_piv_wake_delay_ms(uint16_t value) {
+  return set_piv_delay("piv_wake_ms", &piv_wake_delay_ms, value);
 }

@@ -22,6 +22,9 @@ static size_t host_count = 1;
 static int receives, events, typed, cancel_on_receive;
 static bool v2_reply, late_v2_reply, queue_full;
 static int invalid_replies;
+static bool skip_reply;
+/* hex */
+/* compare */
 
 static uint32_t hid_session_id(void) { return hid_session; }
 static TickType_t xTaskGetTickCount(void) { return ticks; }
@@ -45,6 +48,14 @@ static int xQueueSend(void *queue, const void *item, TickType_t timeout) {
 static int xQueueReceive(void *queue, void *out, uint32_t timeout) {
   assert(queue == password_responses && timeout > 0); receives++;
   if (receives == cancel_on_receive) hid_session++;
+  if (skip_reply) {
+    snprintf(out, 640, "PW_SKIP %s %064d", password_request_nonce, 0);
+    if (!invalid_replies) {
+      for (int i = 0; i < 32; i++) memcpy((char *)out + 41 + 2 * i, "01", 2);
+    }
+    else invalid_replies--;
+    ticks++; return pdTRUE;
+  }
   if (host_count > 1 && events == 1 && !v2_reply) {
     // Model the timeout before the existing legacy event is emitted.
     // Use the fixture clock rather than wall time.
@@ -83,6 +94,7 @@ static void secure_wipe(void *out, size_t length) { memset(out, 0, length); }
 /* submit */
 
 static void reset(size_t hosts) {
+  skip_reply = false;
   host_count = hosts; receives = events = typed = cancel_on_receive = 0;
   v2_reply = late_v2_reply = queue_full = false; ticks = 0; invalid_replies = 0;
 }
@@ -103,6 +115,10 @@ int main(void) {
   assert(!request_and_type_password(match) && typed == 0 && events == 2);
 
   // Invalid authenticated framing does not consume a later valid response.
+  for (size_t hosts = 1; hosts <= 2; hosts++) {
+    reset(hosts); skip_reply = true; invalid_replies = 1;
+    assert(!request_and_type_password(match) && !typed && events == 1 && receives == 2);
+  }
   reset(1); invalid_replies = 1;
   assert(request_and_type_password(match) && typed == 1 && receives == 2);
   reset(1); invalid_replies = 10000;
@@ -113,6 +129,9 @@ int main(void) {
   // Only replies for the outstanding nonce may occupy the single-item queue.
   const char nonce[] = "11111111111111111111111111111111";
   reset(1); assert(begin_password_request(nonce, hid_session));
+  assert(!touch_pin_hid_submit_response("PW_SKIP 22222222222222222222222222222222 tag"));
+  assert(touch_pin_hid_submit_response("PW_SKIP 11111111111111111111111111111111 tag"));
+  xQueueReset(password_responses);
   assert(!touch_pin_hid_submit_response("PW 22222222222222222222222222222222 iv ct mac"));
   assert(!touch_pin_hid_submit_response("PW short iv ct mac"));
   assert(!touch_pin_hid_submit_response("PW2 short 11111111111111111111111111111111 iv ct mac"));

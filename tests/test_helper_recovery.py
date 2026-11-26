@@ -287,7 +287,10 @@ class WatchdogRecoveryTests(unittest.TestCase):
         ):
             helper.serve_port(PORT, once=True, stop_event=stop, device_id=DEVICE_ID)
         self.assertEqual([line.split()[0] for line in connection.written],
-                         [b"STATUS", b"PROVE"] + ([b"PW"] if secure else []))
+                         [b"STATUS", b"PROVE", b"PW" if secure else b"PW_SKIP"])
+        if not secure:
+            tag = helper.mac_hex(KEY, "PW_SKIP|" + NONCE)
+            self.assertEqual(connection.written[-1], f"PW_SKIP {NONCE} {tag}\n".encode())
 
     def test_password_write_failure_consumes_nonce_before_possible_partial_delivery(self):
         connection = Connection(Clock(), [b"OK STATUS protocol=6\n", event_frame()])
