@@ -2438,15 +2438,16 @@ def stage_ota(port: str, image: bytes, digest: str) -> None:
     chunk_size = BLE_OTA_CHUNK_SIZE if ble else OTA_CHUNK_SIZE
     window = BLE_OTA_WRITE_WINDOW if ble else OTA_WRITE_WINDOW
     with foreground_session(port) as session_port:
+        target_port = session_port if isinstance(session_port, str) else port
         # Clear an incomplete upload from an interrupted client. Committed
         # firmware remains in its separate OTA slot.
         try:
-            serial_command(session_port, "OTA ABORT", timeout=2)
+            serial_command(target_port, "OTA ABORT", timeout=2)
         except ToolError:
             # Firmware before 0.1.1 does not support an unscoped abort.
             pass
         serial_command(
-            session_port,
+            target_port,
             "AUTH",
             timeout=15,
             touch_prompt="Touch the device with a registered finger to approve the firmware update.",
@@ -2484,18 +2485,44 @@ def stage_ota(port: str, image: bytes, digest: str) -> None:
             if "power_cycle=required" not in line:
                 raise ToolError("The firmware did not confirm that the OTA slot was staged safely.")
             staged = True
-        except BaseException:
+        except BaseException as exc:
             if not staged:
                 try:
                     serial_exchange(device, f"OTA ABORT {token}", timeout=2)
                 except Exception:
                     pass
+            if isinstance(exc, TimeoutError):
+                detail = f" ({exc})" if str(exc) else ""
+                raise SerialTimeout(
+                    f"tinyTouch timed out during firmware upload{detail}."
+                ) from exc
+            if isinstance(exc, Exception):
+                translated = _translate_transport_error(target_port, exc, in_session=True)
+                if translated is not exc:
+                    raise translated from exc
             raise
         finally:
             device.write_timeout = previous_write_timeout
         if ble:
             say("Rebooting tinyTouch to apply firmware...")
-            serial_exchange(device, "OTA REBOOT", timeout=5)
+            try:
+                serial_exchange(device, "OTA REBOOT", timeout=5)
+            except Exception as exc:
+                if isinstance(exc, ToolError) and not isinstance(exc, SerialTimeout):
+                    raise
+                if isinstance(exc, (TimeoutError, SerialTimeout)):
+                    detail = f" ({exc})" if str(exc) else ""
+                    raise ToolError(
+                        "Firmware image was staged, but tinyTouch did not confirm the BLE reboot"
+                        f"{detail}. Power-cycle tinyTouch to finish applying the update."
+                    ) from exc
+                translated = _translate_transport_error(target_port, exc, in_session=True)
+                if translated is not exc:
+                    raise ToolError(
+                        f"Firmware image was staged, but BLE reboot failed ({translated}). "
+                        "Power-cycle tinyTouch to finish applying the update."
+                    ) from exc
+                raise
 
 
 def serial_exchange(device, command: str, *, timeout: float = 8.0) -> list[str]:

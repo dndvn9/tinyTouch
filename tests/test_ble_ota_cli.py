@@ -281,6 +281,120 @@ class BleCliTests(unittest.TestCase):
         self.assertGreaterEqual(ota_write_start, 0)
         self.assertGreaterEqual(first_write_trace, 0)
 
+    def test_stage_ota_translates_mid_upload_ble_error_and_timeout_to_tool_error(self) -> None:
+        image = bytes(range(256)) * 6  # 1536 bytes -> two 768-byte chunks
+        digest = hashlib.sha256(image).hexdigest()
+
+        for error_kind, raised_exc, expected_cls, expected_msg in (
+            (
+                "ble_disconnect",
+                tinytouch_ble.BleError("GATT write failed"),
+                cli.ToolError,
+                "GATT write failed",
+            ),
+            (
+                "write_timeout",
+                TimeoutError("BLE write timed out"),
+                cli.SerialTimeout,
+                "timed out",
+            ),
+        ):
+            with self.subTest(error_kind=error_kind):
+                write_count = 0
+                commands: list[str] = []
+
+                class FailingBleTransport(FakeTransportConnection):
+                    def write(self, payload: bytes) -> int:
+                        nonlocal write_count
+                        command = payload.decode("ascii").strip()
+                        commands.append(command)
+                        if command.startswith("OTA WRITE "):
+                            write_count += 1
+                            if write_count == 2:
+                                raise raised_exc
+                        return super().write(payload)
+
+                def responder(command: str):
+                    parts = command.split()
+                    if command == "PING":
+                        return "PONG 6"
+                    if command == "OTA ABORT":
+                        return "OK OTA ABORT"
+                    if command == "AUTH":
+                        return "OK AUTH"
+                    if parts[:2] == ["OTA", "BEGIN"]:
+                        return "OK OTA BEGIN next=0"
+                    if parts[:2] == ["OTA", "WRITE"]:
+                        offset = int(parts[3]) + len(base64.b64decode(parts[4]))
+                        return f"OK OTA WRITE next={offset}"
+                    if parts[:2] == ["OTA", "ABORT"]:
+                        return "OK OTA ABORT"
+                    raise AssertionError(f"Unexpected command: {command}")
+
+                conn = FailingBleTransport(BLE_PORT, responder)
+                with (
+                    mock.patch.object(cli, "foreground_helper"),
+                    mock.patch.object(tinytouch_transport, "open_transport", return_value=conn),
+                    mock.patch.object(cli, "say"),
+                ):
+                    with self.assertRaises(expected_cls) as ctx:
+                        cli.stage_ota(BLE_PORT, image, digest)
+
+                self.assertIsInstance(ctx.exception, cli.ToolError)
+                self.assertNotIsInstance(ctx.exception, tinytouch_ble.BleError)
+                self.assertIn(expected_msg, str(ctx.exception))
+                self.assertTrue(commands[-1].startswith("OTA ABORT "))
+                self.assertTrue(conn.closed)
+
+    def test_stage_ota_handles_post_commit_reboot_ble_and_timeout_errors_without_abort(self) -> None:
+        image = b"small-ble-image"
+        digest = hashlib.sha256(image).hexdigest()
+
+        for raised_exc in (
+            tinytouch_ble.BleError("BLE device disconnected."),
+            TimeoutError("BLE reboot write timeout"),
+        ):
+            with self.subTest(exc=type(raised_exc).__name__):
+                commands: list[str] = []
+
+                class RebootFailingTransport(FakeTransportConnection):
+                    def write(self, payload: bytes) -> int:
+                        command = payload.decode("ascii").strip()
+                        commands.append(command)
+                        if command == "OTA REBOOT":
+                            raise raised_exc
+                        return super().write(payload)
+
+                def responder(command: str):
+                    parts = command.split()
+                    if command == "PING":
+                        return "PONG 6"
+                    if command == "OTA ABORT":
+                        return "OK OTA ABORT"
+                    if command == "AUTH":
+                        return "OK AUTH"
+                    if parts[:2] == ["OTA", "BEGIN"]:
+                        return "OK OTA BEGIN next=0"
+                    if parts[:2] == ["OTA", "WRITE"]:
+                        offset = int(parts[3]) + len(base64.b64decode(parts[4]))
+                        return f"OK OTA WRITE next={offset}"
+                    if parts[:2] == ["OTA", "COMMIT"]:
+                        return "OK OTA STAGED power_cycle=required"
+                    raise AssertionError(f"Unexpected command: {command}")
+
+                conn = RebootFailingTransport(BLE_PORT, responder)
+                with (
+                    mock.patch.object(cli, "foreground_helper"),
+                    mock.patch.object(tinytouch_transport, "open_transport", return_value=conn),
+                    mock.patch.object(cli, "say"),
+                ):
+                    with self.assertRaisesRegex(cli.ToolError, "staged") as ctx:
+                        cli.stage_ota(BLE_PORT, image, digest)
+
+                self.assertNotIsInstance(ctx.exception, tinytouch_ble.BleError)
+                self.assertFalse(any(cmd.startswith("OTA ABORT ") for cmd in commands))
+                self.assertTrue(conn.closed)
+
     def test_command_update_over_ble_reboots_waits_for_reconnect_and_reports_version(self) -> None:
         image_path = self.root / "signed.bin"
         payload = b"ble-ota-signed-firmware" * 100
