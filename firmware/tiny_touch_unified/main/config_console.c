@@ -3,10 +3,12 @@
 #include "mbedtls/md.h"
 
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -15,6 +17,7 @@
 #include "nvs_flash.h"
 #include "tusb.h"
 
+#include "ble_transport.h"
 #include "device_config.h"
 #include "fingerprint.h"
 #include "firmware_update.h"
@@ -33,9 +36,24 @@
 #define OTA_WINDOW_US (30LL * 1000000LL)
 #define CDC_WRITE_TIMEOUT_US (2LL * 1000000LL)
 
-static char command[5632];
-static size_t command_length;
-static bool command_overflow;
+typedef enum {
+  CONSOLE_CHANNEL_USB = 0,
+  CONSOLE_CHANNEL_BLE = 1,
+} console_channel_t;
+
+typedef struct {
+  char line[5632];
+  size_t length;
+  bool overflow;
+} console_rx_state_t;
+
+static console_rx_state_t usb_rx;
+static console_rx_state_t ble_rx;
+static char *command;
+static _Atomic int active_reply_channel = CONSOLE_CHANNEL_USB;
+static console_channel_t ota_channel = CONSOLE_CHANNEL_USB;
+static console_channel_t piv_create_channel = CONSOLE_CHANNEL_USB;
+static atomic_bool ble_disconnected_event;
 static char ota_token[33];
 static int64_t authorized_until;
 static unsigned authorized_epoch;
@@ -71,16 +89,43 @@ static bool cdc_write_all(const char *data, size_t length, int64_t deadline) {
   return true;
 }
 
-void config_console_send_line(const char *line) {
+static void config_console_send_line_on(console_channel_t channel, const char *line) {
   if (!line) return;
   if (write_lock) xSemaphoreTake(write_lock, portMAX_DELAY);
   int64_t deadline = esp_timer_get_time() + CDC_WRITE_TIMEOUT_US;
-  bool sent = cdc_write_all(line, strlen(line), deadline);
-  if (sent) cdc_write_all("\r\n", 2, deadline);
+  size_t length = strlen(line);
+  if (channel == CONSOLE_CHANNEL_BLE) {
+    static char ble_tx_buf[1088];
+    if (length + 2 <= sizeof(ble_tx_buf)) {
+      memcpy(ble_tx_buf, line, length);
+      ble_tx_buf[length] = '\r';
+      ble_tx_buf[length + 1] = '\n';
+      (void)ble_transport_console_write(ble_tx_buf, length + 2, deadline);
+      wipe(ble_tx_buf, length + 2);
+    } else if (ble_transport_console_write(line, length, deadline)) {
+      (void)ble_transport_console_write("\r\n", 2, deadline);
+    }
+  } else {
+    bool sent = cdc_write_all(line, length, deadline);
+    if (sent) cdc_write_all("\r\n", 2, deadline);
+  }
   if (write_lock) xSemaphoreGive(write_lock);
 }
 
-static void reply(const char *text) { config_console_send_line(text); }
+void config_console_send_line(const char *line) {
+  config_console_send_line_on((console_channel_t)atomic_load(&active_reply_channel), line);
+}
+
+void config_console_send_event_line(const char *line) {
+  console_channel_t channel = device_config_mode() == DEVICE_MODE_BLE
+                                  ? CONSOLE_CHANNEL_BLE
+                                  : CONSOLE_CHANNEL_USB;
+  config_console_send_line_on(channel, line);
+}
+
+static void reply(const char *text) {
+  config_console_send_line_on((console_channel_t)atomic_load(&active_reply_channel), text);
+}
 
 static bool hex_value(char value) {
   return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f') ||
@@ -135,6 +180,7 @@ static void authorize(void) {
   if (count < 0) { reply("ERR AUTH sensor=offline"); return; }
   bool ok = count == 0 || (count > 0 && fingerprint_authorize_prompted(touch_prompt));
   if (!ok) { reply("ERR AUTH no_match"); return; }
+  if (authorized_epoch != host_pairing_epoch()) { reply("ERR AUTH"); return; }
   authorized_until = esp_timer_get_time() + AUTH_WINDOW_US;
   piv_note_configuration_presence();
   reply(count == 0 ? "OK AUTH first_setup=1" : "OK AUTH");
@@ -147,10 +193,11 @@ static bool token_matches(const char *token) {
 static void clear_ota(void) {
   wipe(ota_token, sizeof(ota_token));
   ota_last_activity = 0;
+  ota_channel = CONSOLE_CHANNEL_USB;
 }
 
 static void status(void) {
-  char line[896], identity[41];
+  char line[1024], identity[41];
   piv_identity_hash(identity);
   device_options_t preferences = device_config_options();
   int count = fingerprint_count();
@@ -164,7 +211,8 @@ static void status(void) {
            "typing_delay_ms=%u submit_enter=%u touch_cooldown_ms=%u "
            "led_idle_color=%u led_success_color=%u led_failure_color=%u led_idle_end_color=%u "
            "led_idle_effect=%u led_idle_cycles=%u led_feedback_ms=%u piv_auto_type=%u "
-           "led_control=%s led_sync=%s piv_touch=%s piv_touch_active=%s piv_visible=%s piv_delay_ms=%u piv_wake_delay_ms=%u",
+           "led_control=%s led_sync=%s piv_touch=%s piv_touch_active=%s piv_visible=%s piv_delay_ms=%u piv_wake_delay_ms=%u "
+           "ble=%u ble_connected=%s ble_bonded=%s",
            TINYTOUCH_FIRMWARE_VERSION, TINYTOUCH_BUILD_ID, device_config_mode_name(),
            piv_uses_provisioned_keys() ? "ready" : "unconfigured",
            sensor_is_ready ? "ready" : "offline", count, identity,
@@ -179,7 +227,10 @@ static void status(void) {
            device_config_piv_touch_enabled() ? "on" : "off",
            usb_ccid_touch_enabled() ? "on" : "off",
            usb_ccid_piv_visible() ? "yes" : "no", (unsigned)device_config_piv_delay_ms(),
-           (unsigned)device_config_piv_wake_delay_ms());
+           (unsigned)device_config_piv_wake_delay_ms(),
+           ble_transport_is_active() ? 1u : 0u,
+           ble_transport_is_connected() ? "yes" : "no",
+           ble_transport_has_bonds() ? "yes" : "no");
 
   reply(line);
 }
@@ -187,8 +238,15 @@ static void status(void) {
 static void set_mode(const char *mode) {
   if (!require_authorized()) return;
   bool ok = strcmp(mode, "PIV") == 0 ? device_config_set_mode(DEVICE_MODE_PIV) :
-            strcmp(mode, "HID") == 0 ? device_config_set_mode(DEVICE_MODE_HID) : false;
+            strcmp(mode, "HID") == 0 ? device_config_set_mode(DEVICE_MODE_HID) :
+            strcmp(mode, "BLE") == 0 ? device_config_set_mode(DEVICE_MODE_BLE) : false;
   reply(ok ? "OK SET MODE" : "ERR SET MODE");
+}
+
+static void ble_clear_bonds(void) {
+  if (!require_authorized()) return;
+  bool ok = ble_transport_clear_bonds();
+  reply(ok ? "OK BLE CLEAR_BONDS" : "ERR BLE CLEAR_BONDS");
 }
 
 static void set_value(char *arguments) {
@@ -319,21 +377,27 @@ static void host_list(void) {
 
 static bool enrollment_running;
 static bool enrollment_disconnected;
+static bool enrollment_over_ble;
+static bool (*enrollment_ble_connected_cb)(void);
 static portMUX_TYPE enrollment_state_lock = portMUX_INITIALIZER_UNLOCKED;
 
 void tud_cdc_line_state_cb(uint8_t interface, bool dtr, bool rts) {
   (void)interface;
   (void)rts;
   portENTER_CRITICAL(&enrollment_state_lock);
-  if (!dtr && enrollment_running) enrollment_disconnected = true;
+  if (!dtr && enrollment_running && !enrollment_over_ble) enrollment_disconnected = true;
   portEXIT_CRITICAL(&enrollment_state_lock);
 }
 
 static bool enrollment_connected(void) {
   portENTER_CRITICAL(&enrollment_state_lock);
   bool disconnected = enrollment_disconnected;
+  bool over_ble = enrollment_over_ble;
+  bool (*ble_connected)(void) = enrollment_ble_connected_cb;
   portEXIT_CRITICAL(&enrollment_state_lock);
-  return !disconnected && tud_cdc_connected();
+  if (disconnected) return false;
+  if (over_ble) return ble_connected ? ble_connected() : false;
+  return tud_cdc_connected();
 }
 
 static void fingerprint_list(void) {
@@ -377,6 +441,7 @@ static void fingerprint_command(char *arguments) {
       ok = fingerprint_enroll_finger(finger, replace, enroll_prompt, enrollment_connected);
       portENTER_CRITICAL(&enrollment_state_lock);
       enrollment_running = false;
+      enrollment_over_ble = false;
       portEXIT_CRITICAL(&enrollment_state_lock);
     }
     reply(ok ? "OK FINGER ENROLL_GROUP" : "ERR FINGER enrollment_failed");
@@ -398,6 +463,7 @@ static void factory_reset(void) {
   bool ok = fingerprint_delete_all() && nvs_flash_erase() == ESP_OK &&
             nvs_flash_init() == ESP_OK && device_config_factory_reset();
   if (ok) {
+    if (ble_transport_is_active()) (void)ble_transport_clear_bonds();
     piv_reload_keys();
     authorized_until = 0;
   }
@@ -409,7 +475,7 @@ static void piv_create_task(void *argument) {
   usb_ccid_begin_console_command();
   bool ok = piv_create_identity();
   piv_create_active = false;
-  reply(ok ? "OK PIV CREATE" : "ERR PIV CREATE");
+  config_console_send_line_on(piv_create_channel, ok ? "OK PIV CREATE" : "ERR PIV CREATE");
   if (ok) {
     // Give CDC enough time to deliver the successful response before asking
     // macOS to rescan the PIV token.
@@ -425,6 +491,7 @@ static void piv_create_task(void *argument) {
 static void piv_create(void) {
   if (!require_authorized()) return;
   if (piv_create_active) { reply("ERR PIV BUSY"); return; }
+  piv_create_channel = (console_channel_t)atomic_load(&active_reply_channel);
   piv_create_active = true;
   BaseType_t created = xTaskCreate(piv_create_task, "piv_create", 10240, NULL, 1, NULL);
   if (created != pdPASS) {
@@ -497,7 +564,12 @@ static void ota_begin(char *arguments) {
                                      parse_u32(size, UINT32_MAX, &image_size) &&
                                      decode_hex(digest, hash, sizeof(hash)) &&
                                      firmware_update_begin(image_size, hash); }
-  if (ok) { memcpy(ota_token, arguments, sizeof(ota_token) - 1); ota_last_activity = esp_timer_get_time(); authorized_until = 0; }
+  if (ok) {
+    memcpy(ota_token, arguments, sizeof(ota_token) - 1);
+    ota_last_activity = esp_timer_get_time();
+    ota_channel = (console_channel_t)atomic_load(&active_reply_channel);
+    authorized_until = 0;
+  }
   wipe(hash, sizeof(hash)); reply(ok ? "OK OTA BEGIN next=0" : "ERR OTA BEGIN");
 }
 
@@ -525,6 +597,17 @@ static void ota_commit(const char *token) {
   reply(ok ? "OK OTA STAGED power_cycle=required" : "ERR OTA COMMIT");
 }
 
+static void ota_reboot(void) {
+  if (!firmware_update_staged()) {
+    reply("ERR OTA REBOOT not_staged");
+    return;
+  }
+  reply("OK OTA REBOOT");
+  vTaskDelay(pdMS_TO_TICKS(300));
+  ble_transport_disconnect_and_stop();
+  esp_restart();
+}
+
 static bool handle_command(void) {
   if (strcmp(command, "PING") == 0) reply("PONG 6");
   else if (strcmp(command, "STATUS") == 0) status();
@@ -535,6 +618,7 @@ static bool handle_command(void) {
     reply(touch_pin_hid_set_host_screen(command + 7) ? "OK SCREEN" : "ERR SCREEN");
   else if (strncmp(command, "SET MODE ", 9) == 0) set_mode(command + 9);
   else if (strncmp(command, "SET ", 4) == 0) set_value(command + 4);
+  else if (strcmp(command, "BLE CLEAR_BONDS") == 0) ble_clear_bonds();
   else if (strncmp(command, "LED PREVIEW ", 12) == 0) led_preview(command + 12);
   else if (strncmp(command, "PROVE ", 6) == 0) {
     char result[71] = "PROOF ";
@@ -558,6 +642,7 @@ static bool handle_command(void) {
   } else if (strncmp(command, "OTA ABORT ", 10) == 0 && token_matches(command + 10)) {
     firmware_update_abort(); clear_ota(); reply("OK OTA ABORT");
   } else if (strncmp(command, "OTA COMMIT ", 11) == 0) ota_commit(command + 11);
+  else if (strcmp(command, "OTA REBOOT") == 0) ota_reboot();
   else reply("ERR COMMAND");
   return false;
 }
@@ -568,42 +653,112 @@ void tud_cdc_rx_cb(uint8_t interface) {
   if (interface == 0 && rx_signal) xSemaphoreGive(rx_signal);
 }
 
-static void console_task(void *arg) {
-  (void)arg;
-  char buffer[1024];
-  while (true) {
-    if (ota_token[0] && esp_timer_get_time() - ota_last_activity > OTA_WINDOW_US) {
-      firmware_update_abort(); clear_ota();
+static void dispatch_console_command(console_channel_t channel) {
+  atomic_store(&active_reply_channel, channel);
+  portENTER_CRITICAL(&enrollment_state_lock);
+  enrollment_ble_connected_cb = ble_transport_is_connected;
+  enrollment_over_ble = (channel == CONSOLE_CHANNEL_BLE);
+  portEXIT_CRITICAL(&enrollment_state_lock);
+  if (channel == CONSOLE_CHANNEL_BLE) {
+    (void)handle_command();
+  } else {
+    usb_ccid_begin_console_command();
+    bool grant_piv = handle_command();
+    // Drain replies before an expired PIV window reconnects CDC.
+    vTaskDelay(pdMS_TO_TICKS(20));
+    usb_ccid_end_console_command();
+    // Re-enumeration clears PIV presence. Grant only after card selection.
+    if (grant_piv) {
+      if (usb_ccid_wait_for_piv()) piv_note_user_presence();
+      else usb_ccid_touch_cancel();
     }
-    bool activity = false;
-    while (tud_cdc_available()) {
-      uint32_t count = tud_cdc_read(buffer, sizeof(buffer)); activity = count != 0;
-      for (uint32_t i = 0; i < count; i++) {
-        if (buffer[i] == '\r') continue;
-        if (buffer[i] == '\n') {
-          command[command_length] = '\0';
-          if (!command_overflow && command_length) {
-            if (strncmp(command, "PW ", 3) == 0 || strncmp(command, "PW2 ", 4) == 0 ||
-                strncmp(command, "PW_SKIP ", 8) == 0) touch_pin_hid_submit_response(command);
-            else {
-              usb_ccid_begin_console_command();
-              bool grant_piv = handle_command();
-              // Drain replies before an expired PIV window reconnects CDC.
-              vTaskDelay(pdMS_TO_TICKS(20));
-              usb_ccid_end_console_command();
-              // Re-enumeration clears PIV presence. Grant only after card selection.
-              if (grant_piv) {
-                if (usb_ccid_wait_for_piv()) piv_note_user_presence();
-                else usb_ccid_touch_cancel();
-              }
-            }
-          } else if (command_overflow) reply("ERR LINE");
-          wipe(command, command_length);
-          command_length = 0; command_overflow = false;
-        } else if (command_length + 1 < sizeof(command)) command[command_length++] = buffer[i];
-        else command_overflow = true;
+  }
+  portENTER_CRITICAL(&enrollment_state_lock);
+  enrollment_over_ble = false;
+  portEXIT_CRITICAL(&enrollment_state_lock);
+  atomic_store(&active_reply_channel, CONSOLE_CHANNEL_USB);
+}
+
+static void handle_ble_disconnect_if_pending(void) {
+  if (atomic_exchange(&ble_disconnected_event, false)) {
+    if (ota_token[0] && ota_channel == CONSOLE_CHANNEL_BLE) {
+      firmware_update_abort();
+      clear_ota();
+    }
+    wipe(ble_rx.line, sizeof(ble_rx.line));
+    ble_rx.length = 0;
+    ble_rx.overflow = false;
+  }
+}
+
+static bool drain_channel_rx(console_channel_t channel) {
+  char buffer[1024];
+  console_rx_state_t *rx = (channel == CONSOLE_CHANNEL_BLE) ? &ble_rx : &usb_rx;
+  bool activity = false;
+  while (channel == CONSOLE_CHANNEL_BLE ? ble_transport_console_available() > 0
+                                        : tud_cdc_available() > 0) {
+    if (channel == CONSOLE_CHANNEL_BLE && atomic_load(&ble_disconnected_event)) break;
+    size_t count = channel == CONSOLE_CHANNEL_BLE
+                       ? ble_transport_console_read(buffer, sizeof(buffer))
+                       : (size_t)tud_cdc_read(buffer, sizeof(buffer));
+    if (count == 0) break;
+    activity = true;
+    for (size_t i = 0; i < count; i++) {
+      if (buffer[i] == '\r') continue;
+      if (buffer[i] == '\n') {
+        if (channel == CONSOLE_CHANNEL_BLE && atomic_load(&ble_disconnected_event)) {
+          wipe(buffer, sizeof(buffer));
+          return activity;
+        }
+        rx->line[rx->length] = '\0';
+        if (!rx->overflow && rx->length) {
+          command = rx->line;
+          if (strncmp(command, "PW ", 3) == 0 || strncmp(command, "PW2 ", 4) == 0 ||
+              strncmp(command, "PW_SKIP ", 8) == 0) {
+            touch_pin_hid_submit_response(command);
+          } else {
+            dispatch_console_command(channel);
+          }
+          command = NULL;
+        } else if (rx->overflow) {
+          config_console_send_line_on(channel, "ERR LINE");
+        }
+        wipe(rx->line, rx->length);
+        rx->length = 0;
+        rx->overflow = false;
+        if (channel == CONSOLE_CHANNEL_BLE && atomic_load(&ble_disconnected_event)) {
+          wipe(buffer, sizeof(buffer));
+          return activity;
+        }
+      } else if (rx->length + 1 < sizeof(rx->line)) {
+        rx->line[rx->length++] = buffer[i];
+      } else {
+        rx->overflow = true;
       }
     }
+  }
+  wipe(buffer, sizeof(buffer));
+  return activity;
+}
+
+static bool console_step(void) {
+  handle_ble_disconnect_if_pending();
+  if (ota_token[0] && esp_timer_get_time() - ota_last_activity > OTA_WINDOW_US) {
+    firmware_update_abort();
+    clear_ota();
+  }
+  bool activity = false;
+  activity |= drain_channel_rx(CONSOLE_CHANNEL_USB);
+  handle_ble_disconnect_if_pending();
+  activity |= drain_channel_rx(CONSOLE_CHANNEL_BLE);
+  handle_ble_disconnect_if_pending();
+  return activity;
+}
+
+static void console_task(void *arg) {
+  (void)arg;
+  while (true) {
+    bool activity = console_step();
     // RX wakes us immediately, including encrypted password responses. The
     // bounded idle wait also keeps OTA expiry active without polling at 100 Hz.
     if (!activity) xSemaphoreTake(rx_signal, pdMS_TO_TICKS(100));
@@ -619,6 +774,15 @@ void config_console_start(void) {
   configASSERT(created == pdPASS);
 }
 
-void config_console_ble_rx_ready(void) {}
+void config_console_ble_rx_ready(void) {
+  if (rx_signal) xSemaphoreGive(rx_signal);
+}
 
-void config_console_ble_disconnected(void) {}
+void config_console_ble_disconnected(void) {
+  host_pairing_usb_reset();
+  portENTER_CRITICAL(&enrollment_state_lock);
+  if (enrollment_running && enrollment_over_ble) enrollment_disconnected = true;
+  portEXIT_CRITICAL(&enrollment_state_lock);
+  atomic_store(&ble_disconnected_event, true);
+  if (rx_signal) xSemaphoreGive(rx_signal);
+}

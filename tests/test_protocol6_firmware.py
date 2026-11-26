@@ -9,10 +9,25 @@ class ProtocolSixFirmwareTests(unittest.TestCase):
     def source(self, name: str) -> str:
         return (MAIN / name).read_text()
 
-    def test_no_firmware_software_restart_path(self) -> None:
+    def test_software_restart_only_allowed_for_staged_ota_reboot(self) -> None:
         source = "\n".join(path.read_text() for path in MAIN.glob("*.c"))
-        self.assertNotIn("esp_restart", source)
         self.assertNotIn("RTC_CNTL_FORCE_DOWNLOAD_BOOT", source)
+        self.assertEqual(source.count("esp_restart"), 1)
+        console = self.source("config_console.c")
+        self.assertIn('#include "esp_system.h"', console)
+        self.assertIn('#include "ble_transport.h"', console)
+        ota_reboot = console.split("static void ota_reboot(void) {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("if (!firmware_update_staged())", ota_reboot)
+        self.assertIn("ble_transport_disconnect_and_stop();", ota_reboot)
+        self.assertIn("esp_restart();", ota_reboot)
+        self.assertLess(
+            ota_reboot.index("if (!firmware_update_staged())"),
+            ota_reboot.index("esp_restart()"),
+        )
+        self.assertLess(
+            ota_reboot.index("ble_transport_disconnect_and_stop();"),
+            ota_reboot.index("esp_restart()"),
+        )
 
     def test_protocol_six_supports_optional_touch_visibility(self) -> None:
         cmake = self.source("CMakeLists.txt")

@@ -57,6 +57,57 @@ class BleFirmwareTests(unittest.TestCase):
             },
         )
 
+    def test_ble_console_dual_channel_and_ota_reboot(self):
+        self._compile_and_run(
+            "ble_console_test.c",
+            extra_headers={
+                "esp_system.h": '#include "led_stubs.h"\nvoid esp_restart(void);\n',
+                "esp_timer.h": "#pragma once\n#include <stdint.h>\nint64_t esp_timer_get_time(void);\n",
+                "freertos/task.h": (
+                    "#pragma once\n"
+                    '#include "led_stubs.h"\n'
+                    "void vTaskDelete(TaskHandle_t task);\n"
+                    "static inline int ble_console_xTaskCreate(void (*task)(void *), "
+                    "const char *name, int stack, void *arg, int priority, "
+                    "TaskHandle_t *handle) {\n"
+                    "  (void)task; (void)name; (void)stack; (void)arg; (void)priority;\n"
+                    "  if (handle) *handle = (void *)1;\n"
+                    "  return pdPASS;\n"
+                    "}\n"
+                    "#define xTaskCreate ble_console_xTaskCreate\n"
+                ),
+                "mbedtls/base64.h": (
+                    "#pragma once\n#include <stddef.h>\n"
+                    "int mbedtls_base64_decode(unsigned char *dst, size_t dlen, "
+                    "size_t *olen, const unsigned char *src, size_t slen);\n"
+                ),
+                "mbedtls/md.h": (
+                    "#pragma once\n#include <stddef.h>\n"
+                    "typedef int mbedtls_md_type_t;\n"
+                    "typedef struct { int unused; } mbedtls_md_info_t;\n"
+                    "#define MBEDTLS_MD_SHA256 1\n"
+                    "const mbedtls_md_info_t *mbedtls_md_info_from_type(mbedtls_md_type_t md_type);\n"
+                    "int mbedtls_md_hmac(const mbedtls_md_info_t *md_info, "
+                    "const unsigned char *key, size_t keylen, "
+                    "const unsigned char *input, size_t ilen, "
+                    "unsigned char *output);\n"
+                ),
+                "nvs_flash.h": (
+                    '#pragma once\n#include "led_stubs.h"\n'
+                    "esp_err_t nvs_flash_erase(void);\n"
+                    "esp_err_t nvs_flash_init(void);\n"
+                ),
+                "tusb.h": (
+                    "#pragma once\n#include <stdbool.h>\n#include <stdint.h>\n"
+                    "bool tud_cdc_connected(void);\n"
+                    "uint32_t tud_cdc_available(void);\n"
+                    "uint32_t tud_cdc_read(void *buffer, uint32_t bufsize);\n"
+                    "uint32_t tud_cdc_write(const void *buffer, uint32_t bufsize);\n"
+                    "uint32_t tud_cdc_write_flush(void);\n"
+                ),
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
