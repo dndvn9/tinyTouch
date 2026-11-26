@@ -61,16 +61,18 @@ tinytouch --help
 |---|---|
 | `-h`, `--help` | Show the help text and exit the CLI |
 | `--verbose` | Show command and device diagnostics |
-| `--port PATH` | Select a serial device for commands or the interactive menu |
+| `--port PATH` | Select a USB serial path (`/dev/cu.*`) or BLE device (`ble:TT-...`) for commands or the interactive menu |
 | `--version` | Show the CLI version and exit the CLI |
 
 Global options must precede the command:
 
 ```sh
 tinytouch --verbose status
+tinytouch --port ble:TT-AABBCCDDEEFF status
 ```
 
-Most commands accept `--port PATH`. Without it, the CLI finds or prompts for a device.
+Most commands accept `--port PATH`. Without it, the CLI finds or prompts for a
+device, checking connected USB serial ports first and falling back to BLE.
 Command-specific `--port` overrides the global selection.
 
 Use `tinytouch help COMMAND` as an alternative to `tinytouch COMMAND --help`.
@@ -84,26 +86,53 @@ standard error. Explicit commands use exit codes `1` for operation errors,
 tinytouch ports [--json]
 ```
 
-Lists available USB serial paths without opening a device connection. Select a path with
-`tinytouch --port PATH`. If no paths appear, connect tinyTouch with a USB cable that supports data and retry.
+Lists available USB serial paths and discovered BLE tinyTouch devices (`ble:TT-...`)
+without opening a device console session. Select a device with
+`tinytouch --port PATH` (for example `tinytouch --port /dev/cu.usbmodem101` or
+`tinytouch --port ble:TT-AABBCCDDEEFF`). BLE discovery requires Bluetooth to be
+turned on and Bluetooth permission enabled in **System Settings → Privacy & Security → Bluetooth**.
+If no devices appear, connect tinyTouch with a USB cable that supports data or pair it over Bluetooth and retry.
 
 ## `setup`
 
 ```text
-tinytouch setup [--mode {hid,piv}] [--port PATH] [--skip-enroll] [--no-pair]
+tinytouch setup [--mode {hid,piv,ble}] [--port PATH] [--skip-enroll] [--no-pair]
 ```
 
-Checks the device, enrolls a fingerprint, and configures PIV or HID.
+Checks the device, enrolls a fingerprint, and configures PIV, HID, or BLE.
 
 `--skip-enroll` keeps current templates. `--no-pair` applies only to PIV and leaves the identity unpaired on macOS.
+
+In `ble` mode, setup switches tinyTouch to wireless BLE password entry, prompts
+you to power-cycle tinyTouch (for example on an external USB power source) and
+pair/connect **tinyTouch** in **System Settings → Bluetooth**, discovers the
+encrypted BLE device, saves the Mac password in Keychain under the shared
+device identity (`TT-...`), and starts the background helper. Using BLE requires
+Bluetooth permission in **System Settings → Privacy & Security → Bluetooth** for
+Terminal and the helper.
 
 ## `mode`
 
 ```text
-tinytouch mode {hid,piv} [--port PATH]
+tinytouch mode {hid,piv,ble} [--port PATH]
 ```
 
 Changes mode after fingerprint approval. Reconnect the device when prompted.
+Switching to `ble` prompts you to power-cycle tinyTouch and pair/connect
+**tinyTouch** in **System Settings → Bluetooth**. Switching from `ble` back to
+`hid` or `piv` requires connecting tinyTouch with a USB cable.
+
+## `ble`
+
+```text
+tinytouch ble clear-bonds [--port PATH]
+```
+
+Clears stored BLE pairing bonds on tinyTouch (`BLE CLEAR_BONDS`) after
+fingerprint approval and removes the cached device mapping from
+`~/Library/Application Support/tinyTouch/ble-devices.json` on this Mac. Remove
+**tinyTouch** in **System Settings → Bluetooth** as well to clear the macOS
+bond before re-pairing.
 
 ## `password`
 
@@ -238,7 +267,7 @@ JSON contains:
 | `protocol` | Host/device protocol; the current CLI requires `6` |
 | `firmware` | Firmware semantic version |
 | `build` | First 12 characters of the source commit, or `development` |
-| `mode` | `piv` or `hid` |
+| `mode` | `piv`, `hid`, or `ble` |
 | `piv` | `ready` or `unconfigured` |
 | `led` | Saved sensor lighting setting: `on`/`off` (0.1.29+) or `only-auth` (0.1.30+) |
 | `led_only_auth` | `1` when authentication-only lighting is supported (firmware 0.1.30+) |
@@ -247,6 +276,9 @@ JSON contains:
 | `piv_wake_delay_ms` | Saved delay between the display wake keystroke and PIV card presentation, in milliseconds |
 | `piv_delay_ms` | Saved delay before PIN entry after PIV selection and USB/HID readiness, in milliseconds |
 | `piv_visible` | Whether USB currently exposes the smart-card interface: `yes` or `no` |
+| `ble` | `1` when BLE transport is active (`mode=ble`), or `0` when the BLE radio is off |
+| `ble_connected` | Whether a BLE central is currently connected: `yes` or `no` |
+| `ble_bonded` | Whether tinyTouch has at least one stored BLE bond: `yes` or `no` |
 | `sensor` | `ready` or `offline` after a live UART probe |
 | `fingerprints` | Raw template count, retained for compatibility; use `tinytouch fingers` for fingerprint blocks |
 | `finger_groups` | `1` when whole-finger commands are supported (firmware 0.1.29+) |
@@ -265,7 +297,7 @@ to names.
 tinytouch test [--port PATH]
 ```
 
-Checks serial communication and device status.
+Checks USB serial or BLE communication and device status.
 
 ## `logs`
 
@@ -397,13 +429,19 @@ tinytouch update [--port PATH]
 tinytouch update --file signed-firmware.bin [--port PATH]
 ```
 
-Updates the CLI, HID helper, and firmware. Reconnect the device after staging.
+Updates the CLI, HID helper, and firmware. Over USB, reconnect the device after staging.
+
+Both release updates and `--file` also work wirelessly over BLE (select automatically
+when no USB device is connected, or pass `--port ble:TT-...`). Over BLE, the CLI
+uploads the signed image in 768-byte chunks, verifies and commits the OTA slot,
+sends `OTA REBOOT` automatically, waits up to 30 seconds for tinyTouch to reconnect
+over Bluetooth, and checks `STATUS` to confirm the running firmware version.
 
 Use `--file` to upload a local signed firmware image through the same OTA path.
 Keep the device connected normally and approve with an enrolled finger when
 prompted. The device verifies the signature before selecting the new image.
 This option updates device firmware without downloading a release or replacing
-the installed CLI and helper. Unplug and reconnect after the update is ready.
+the installed CLI and helper. Over USB, unplug and reconnect after the update is ready.
 
 ## `factory-reset`
 

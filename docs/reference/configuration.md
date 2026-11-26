@@ -15,7 +15,7 @@ points. `tinytouch config` displays saved values beside defaults.
 
 | Name | Default | Values | Effect |
 |---|---|---|---|
-| `mode` | `piv` | `piv`, `hid` | Smart card authentication or password entry; requires reconnect |
+| `mode` | `piv` | `piv`, `hid`, `ble` | Smart card authentication, USB HID password entry, or BLE wireless password entry; requires reconnect or power-cycle |
 | `led` | `on` | `on`, `off`, `only-auth` | All lighting, no lighting, or authentication feedback only |
 | `piv_wake_delay_ms` | `700` | 0–5000 ms | Delay between the display wake keystroke and PIV card presentation |
 | `piv_delay_ms` | `50` | 0–5000 ms | Delay before automatic PIV PIN entry |
@@ -50,7 +50,7 @@ blob; missing or invalid extra preferences use defaults without rewriting creden
 | Setting | Default | Valid range |
 |---|---:|---:|
 | Sensor lighting | On | Off, on, or authentication feedback only |
-| Mode | PIV | PIV or HID |
+| Mode | PIV | PIV, HID, or BLE |
 | Touch-activated PIV | Off | Off or on |
 | PIV delay after display wake | 700 ms | 0–5000 ms |
 | PIV delay before PIN entry | 50 ms | 0–5000 ms |
@@ -261,15 +261,54 @@ journal, separately from the existing device configuration and credentials.
 
 ## Registered HID computers
 
-Firmware supports eight registered HID computers. The login Keychain stores
-each Mac's password and pairing key.
+Firmware supports eight registered HID computers (shared across USB HID and BLE). The login Keychain stores
+each Mac's password and pairing key under the device ID (`TT-<12 hex MAC>`).
 
 ```sh
 tinytouch computers
 tinytouch computers remove HOST_ID
 ```
 
-Removing the last registered computer selects PIV mode.
+Removing the last registered computer in `hid` or `ble` mode selects PIV mode.
+
+## BLE wireless unlock and OTA
+
+When `mode=ble` is selected (`tinytouch setup --mode ble` or `tinytouch mode ble`),
+tinyTouch persists the preference in ESP32 NVS (`tt6/ble_mode`) alongside schema-6
+configuration (`tt6/config`), preserving enrolled fingerprints, registered
+computers, and PIV keys across firmware upgrades and rollbacks.
+
+- **Radio and USB coexistence:** In `piv` and `hid` modes, the BLE radio stays
+  off. In `ble` mode, NimBLE runs in Peripheral mode exposing BLE HID over GATT
+  (`0x1812`, keyboard) and the encrypted tinyTouch Console service
+  (`74540001-544f-4543-8820-434f4e534f4c`), while USB HID and CCID remain
+  inactive. USB CDC remains active whenever plugged into a Mac for diagnostics,
+  logs, and mode switching.
+- **Shared device identity:** BLE Device Information Service Serial Number
+  (`0x2A25`) reports the same `TT-<12 hex MAC>` identifier as USB, so Keychain
+  passwords, per-finger overrides, pairing keys, and replay state are shared
+  between USB HID and BLE. When the same device is connected over both USB and
+  BLE, the helper and CLI prefer USB.
+- **Security and typing gate:** BLE GATT Console and HID characteristics require
+  an encrypted, bonded link (`LE Secure Connections` / Just Works). Unlock
+  requests use `PW2` encrypted challenge-response and are gated by the helper's
+  `SCREEN` state (lock screen or a focused secure password field with
+  Accessibility permission). Firmware enforces a 10 ms minimum BLE HID pacing
+  floor per keystroke report without modifying the saved `typing_delay_ms`
+  setting.
+- **macOS Bluetooth permission:** BLE discovery, setup, helper workers, and
+  wireless updates require Bluetooth turned on and permission granted in
+  **System Settings → Privacy & Security → Bluetooth** for Terminal and the
+  running helper.
+- **Wireless BLE OTA and rollback:** `tinytouch update` over BLE transfers
+  signed firmware in 768-byte chunks, verifies the signature, sends `OTA REBOOT`
+  automatically, and waits for BLE reconnection. Firmware cancels OTA rollback
+  only after NimBLE initializes cleanly; if a broken build fails BLE startup,
+  the bootloader automatically rolls back to the previous working slot.
+- **Clearing BLE bonds:** Run `tinytouch ble clear-bonds` to clear bonds on the
+  device (`BLE CLEAR_BONDS`) and remove the cached peripheral mapping from
+  `ble-devices.json`, then remove **tinyTouch** in **System Settings → Bluetooth**
+  to clear the macOS bond.
 
 ## PIV state
 
@@ -285,6 +324,7 @@ current USB visibility.
 |---|---|
 | `~/Library/LaunchAgents/com.tinytouch.helper.plist` | HID background service |
 | `~/Library/Application Support/tinyTouch/` | CLI bundles, helper coordination, replay state, and per-device settings |
+| `~/Library/Application Support/tinyTouch/ble-devices.json` | Cached `TT-<MAC>` to CoreBluetooth peripheral UUID mappings (mode `0600`) |
 | `~/Library/Logs/tinyTouch/helper.log` | HID helper standard output |
 | `~/Library/Logs/tinyTouch/helper.err` | HID helper diagnostics |
 
