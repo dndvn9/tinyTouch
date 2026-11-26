@@ -46,6 +46,17 @@ class BleFirmwareTests(unittest.TestCase):
     def test_ble_mode_persistence_and_schema6_compatibility(self):
         self._compile_and_run("ble_config_test.c")
 
+    def test_ble_transport_encryption_gating_and_chunking(self):
+        self._compile_and_run(
+            "ble_transport_test.c",
+            extra_headers={
+                "esp_err.h": "typedef int esp_err_t;\n",
+                "esp_timer.h": "int64_t esp_timer_get_time(void);\n",
+                "tusb.h": "typedef struct { int unused; } tusb_desc_device_t;\n",
+                "host_pairing.h": "void host_pairing_usb_reset(void);\n",
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

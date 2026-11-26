@@ -9,6 +9,7 @@
 
 #include <string.h>
 
+#include "ble_transport.h"
 #include "config_console.h"
 #include "device_config.h"
 #include "fingerprint.h"
@@ -75,6 +76,16 @@ void app_main(void) {
   piv_init();
   usb_ccid_start(piv_handle_apdu);
   config_console_start();
+  if (device_config_mode() == DEVICE_MODE_BLE) {
+    // SAR ADC random source conflicts with BT radio init; HW RNG switches to
+    // the BLE radio entropy source once NimBLE initializes.
+    bootloader_random_disable();
+    if (!ble_transport_start(config_console_ble_rx_ready,
+                             config_console_ble_disconnected)) {
+      ESP_LOGE("tiny_touch", "BLE transport startup failed; preserving rollback state");
+      return;
+    }
+  }
   touch_pin_hid_start();
   // All persistent state and runtime services initialized successfully. Keep
   // this OTA slot across later power cycles instead of rolling back once.

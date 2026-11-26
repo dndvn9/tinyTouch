@@ -618,3 +618,7 @@ void config_console_start(void) {
   BaseType_t created = xTaskCreate(console_task, "console", 10240, NULL, 3, NULL);
   configASSERT(created == pdPASS);
 }
+
+void config_console_ble_rx_ready(void) {}
+
+void config_console_ble_disconnected(void) {}
