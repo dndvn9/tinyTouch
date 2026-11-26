@@ -80,7 +80,7 @@ static void update_usb_policy(void) {
   int64_t now = esp_timer_get_time();
   bool piv_mode = device_config_mode() == DEVICE_MODE_PIV;
   taskENTER_CRITICAL(&policy_lock);
-  bool expose = !touch_enabled || (piv_mode && (now < touch_until || now < setup_until));
+  bool expose = piv_mode && (!touch_enabled || now < touch_until || now < setup_until);
   // A resume rescan and the insertion promised by the same touch share one reconnect.
   bool reconnect = !touch_waking && (reconnect_requested || expose != piv_exposed);
   taskEXIT_CRITICAL(&policy_lock);
@@ -355,7 +355,7 @@ void usb_ccid_start(ccid_apdu_handler_t handler) {
   // Apply the persisted preference at boot. SET can therefore acknowledge and
   // verify over CDC without disconnecting the command that saved the setting.
   touch_enabled = device_config_piv_touch_enabled();
-  piv_exposed = !touch_enabled;
+  piv_exposed = (device_config_mode() == DEVICE_MODE_PIV) && !touch_enabled;
   tiny_touch_set_piv_descriptor(piv_exposed);
   reconnect_done = xSemaphoreCreateBinary();
   configASSERT(reconnect_done);

@@ -7,6 +7,7 @@
 typedef enum {
   DEVICE_MODE_PIV = 0,
   DEVICE_MODE_HID = 1,
+  DEVICE_MODE_BLE = 2,
 } device_mode_t;
 
 #define DEVICE_CONFIG_MAX_HID_HOSTS 8

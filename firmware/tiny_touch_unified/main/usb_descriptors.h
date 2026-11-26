@@ -11,5 +11,6 @@ extern char const *tiny_touch_string_descriptors[];
 extern int const tiny_touch_string_descriptor_count;
 
 void tiny_touch_init_serial(void);
+const char *tiny_touch_serial_string(void);
 // Call before USB starts, or from the USB task while disconnected.
 void tiny_touch_set_piv_descriptor(bool exposed);

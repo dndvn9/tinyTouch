@@ -13,8 +13,8 @@ static fingerprint_match_t poll_match_with_led(void) {
 static TickType_t clock_ticks;
 static int mutexes[128], mutex_count;
 static stored_config_t disk_config;
-static bool have_piv_touch, write_piv_touch, have_piv_delay, write_piv_delay;
-static uint8_t disk_piv_touch, pending_piv_touch;
+static bool have_piv_touch, write_piv_touch, have_ble_mode, write_ble_mode, have_piv_delay, write_piv_delay;
+static uint8_t disk_piv_touch, pending_piv_touch, disk_ble_mode, pending_ble_mode;
 static uint16_t disk_piv_delay, pending_piv_delay, disk_wake_delay, pending_wake_delay;
 static bool have_wake_delay, write_wake_delay;
 static bool have_config, have_led, stage_led, fail_save;
@@ -107,6 +107,10 @@ int nvs_get_u8(nvs_handle_t handle, const char *key, uint8_t *value) {
     if (!have_piv_touch) return ESP_ERR_NVS_NOT_FOUND;
     *value = disk_piv_touch; return ESP_OK;
   }
+  if (strcmp(key, "ble_mode") == 0) {
+    if (!have_ble_mode) return ESP_ERR_NVS_NOT_FOUND;
+    *value = disk_ble_mode; return ESP_OK;
+  }
   (void)handle; assert(strcmp(key, "led_enabled") == 0);
   if (!have_led) return -1; *value = disk_led; return ESP_OK;
 }
@@ -116,6 +120,7 @@ int nvs_set_u8(nvs_handle_t handle, const char *key, uint8_t value) {
     pending_manual_stage = value; stage_manual = true; return ESP_OK;
   }
   if (strcmp(key, "piv_touch") == 0) { pending_piv_touch = value; write_piv_touch = true; return ESP_OK; }
+  if (strcmp(key, "ble_mode") == 0) { pending_ble_mode = value; write_ble_mode = true; return ESP_OK; }
   (void)handle; assert(strcmp(key, "led_enabled") == 0); pending_led = value; stage_led = true; return ESP_OK;
 }
 int nvs_commit(nvs_handle_t handle) {
@@ -129,6 +134,7 @@ int nvs_commit(nvs_handle_t handle) {
   if (stage_profiles) { disk_profiles = staged_profiles; have_profiles = true; stage_profiles = false; }
   if (stage_led) { disk_led = pending_led; have_led = true; stage_led = false; }
   if (write_piv_touch) { disk_piv_touch = pending_piv_touch; have_piv_touch = true; write_piv_touch = false; }
+  if (write_ble_mode) { disk_ble_mode = pending_ble_mode; have_ble_mode = true; write_ble_mode = false; }
   if (write_wake_delay) { disk_wake_delay = pending_wake_delay; have_wake_delay = true; write_wake_delay = false; }
   if (write_piv_delay) { disk_piv_delay = pending_piv_delay; have_piv_delay = true; write_piv_delay = false; }
   return ESP_OK;

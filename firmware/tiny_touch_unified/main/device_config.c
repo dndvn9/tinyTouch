@@ -49,6 +49,7 @@ static bool valid_options(const device_options_t *value) {
          (effect == 1 || effect == 2 || effect == 3 || effect == 5 || effect == 6);
 }
 static bool piv_touch_enabled;
+static bool ble_mode_enabled;
 static uint16_t piv_wake_delay_ms = PIV_WAKE_DELAY_DEFAULT_MS;
 static uint16_t piv_delay_ms = PIV_DELAY_DEFAULT_MS;
 
@@ -102,6 +103,15 @@ static bool replace_locked(const stored_config_t *candidate) {
   return true;
 }
 
+static bool save_ble_mode_locked(bool enabled) {
+  nvs_handle_t handle;
+  if (nvs_open(CONFIG_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return false;
+  esp_err_t result = nvs_set_u8(handle, "ble_mode", enabled ? 1 : 0);
+  if (result == ESP_OK) result = nvs_commit(handle);
+  nvs_close(handle);
+  return result == ESP_OK;
+}
+
 void device_config_init(void) {
   config_mutex = xSemaphoreCreateMutex();
   assert(config_mutex != NULL);
@@ -129,6 +139,10 @@ void device_config_init(void) {
   piv_touch_enabled = loaded_ok &&
       nvs_get_u8(handle, "piv_touch", &stored_piv_touch) == ESP_OK &&
       stored_piv_touch == 1;
+  uint8_t stored_ble_mode = 0;
+  ble_mode_enabled = loaded_ok &&
+      nvs_get_u8(handle, "ble_mode", &stored_ble_mode) == ESP_OK &&
+      stored_ble_mode == 1;
   // Store timing separately so upgrades retain the existing configuration blob.
   uint16_t stored_wake_delay;
   piv_wake_delay_ms = PIV_WAKE_DELAY_DEFAULT_MS;
@@ -146,16 +160,31 @@ void device_config_init(void) {
 }
 
 device_mode_t device_config_mode(void) {
-  lock(); device_mode_t value = (device_mode_t)config.mode; unlock(); return value;
+  lock();
+  device_mode_t value = ble_mode_enabled ? DEVICE_MODE_BLE : (device_mode_t)config.mode;
+  unlock();
+  return value;
 }
 
 const char *device_config_mode_name(void) {
-  return device_config_mode() == DEVICE_MODE_HID ? "hid" : "piv";
+  switch (device_config_mode()) {
+    case DEVICE_MODE_BLE: return "ble";
+    case DEVICE_MODE_HID: return "hid";
+    default: return "piv";
+  }
 }
 
 bool device_config_set_mode(device_mode_t mode) {
-  lock(); stored_config_t candidate = config; candidate.mode = mode;
-  bool ok = replace_locked(&candidate); unlock(); return ok;
+  if (mode != DEVICE_MODE_PIV && mode != DEVICE_MODE_HID && mode != DEVICE_MODE_BLE)
+    return false;
+  lock();
+  stored_config_t candidate = config;
+  bool next_ble = (mode == DEVICE_MODE_BLE);
+  candidate.mode = next_ble ? DEVICE_MODE_HID : (uint8_t)mode;
+  bool ok = replace_locked(&candidate) && save_ble_mode_locked(next_ble);
+  if (ok) ble_mode_enabled = next_ble;
+  unlock();
+  return ok;
 }
 
 size_t device_config_hid_host_count(void) {
@@ -196,8 +225,12 @@ bool device_config_remove_hid_host(const uint8_t id[DEVICE_CONFIG_HID_KEY_ID_SIZ
           (candidate.hid_host_count - index - 1) * sizeof(candidate.hid_hosts[0]));
   candidate.hid_host_count--; memset(&candidate.hid_hosts[candidate.hid_host_count], 0,
                                     sizeof(candidate.hid_hosts[0]));
-  if (candidate.mode == DEVICE_MODE_HID && candidate.hid_host_count == 0) candidate.mode = DEVICE_MODE_PIV;
-  bool ok = replace_locked(&candidate); unlock(); return ok;
+  bool clear_ble = (candidate.mode == DEVICE_MODE_HID || ble_mode_enabled) &&
+                   candidate.hid_host_count == 0;
+  if (clear_ble) candidate.mode = DEVICE_MODE_PIV;
+  bool ok = replace_locked(&candidate) && (!clear_ble || save_ble_mode_locked(false));
+  if (ok && clear_ble) ble_mode_enabled = false;
+  unlock(); return ok;
 }
 
 bool device_config_set_fingerprint_profile_views(uint8_t views) {
@@ -255,10 +288,11 @@ bool device_config_factory_reset(void) {
   if (result == ESP_OK) {
     result = nvs_set_blob(handle, "custom", &reset_options, sizeof(reset_options));
     if (result == ESP_OK) result = nvs_set_blob(handle, CONFIG_KEY, &candidate, sizeof(candidate));
+    if (result == ESP_OK) result = nvs_set_u8(handle, "ble_mode", 0);
     if (result == ESP_OK) result = nvs_commit(handle);
     nvs_close(handle);
   }
-  if (result == ESP_OK) { config = candidate; options = reset_options; }
+  if (result == ESP_OK) { config = candidate; options = reset_options; ble_mode_enabled = false; }
   unlock(); return result == ESP_OK;
 }
 

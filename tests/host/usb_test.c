@@ -96,7 +96,9 @@ static void check_descriptor(bool exposed) {
 
 int main(void) {
   // Default firmware still exposes the legacy composite device.
+  assert(strcmp(tiny_touch_serial_string(), "TT-PIV-PROTOTYPE") == 0);
   usb_ccid_start(apdu); check_descriptor(true);
+  assert(strcmp(tiny_touch_serial_string(), "TT-2A2A2A2A2A2A") == 0);
   assert(!usb_ccid_touch_enabled() && usb_ccid_wait_for_piv());
   int old = reconnects;
   update_usb_policy(); assert(reconnects == old);
@@ -251,6 +253,14 @@ int main(void) {
   assert(!login_response_pending);
   ccid_xfer_cb(0, CCID_EP_IN, XFER_RESULT_SUCCESS, 12);
   update_usb_policy(); check_descriptor(true);
+
+  // BLE mode hides CCID at boot and during policy updates, even when piv_touch is off.
+  preference = false; mode = DEVICE_MODE_BLE;
+  usb_ccid_start(apdu); check_descriptor(false);
+  assert(!usb_ccid_piv_visible());
+  update_usb_policy(); check_descriptor(false);
+  old = apdus;
+  in_busy = false; handle_message(select_piv, sizeof(select_piv)); assert(apdus == old);
   return 0;
 }
 
