@@ -871,5 +871,197 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
         self.assertEqual(opened_manager.state(), 5)
 
 
+class TransportAbstractionTests(unittest.TestCase):
+    def test_importing_tinytouch_transport_is_lazy(self):
+        script = (
+            "import sys; "
+            f"sys.path.insert(0, {str(MACOS_DIR)!r}); "
+            "import tinytouch_transport; "
+            "assert 'serial' not in sys.modules, 'serial loaded eagerly'; "
+            "assert 'bleak' not in sys.modules, 'bleak loaded eagerly'; "
+            "assert 'CoreBluetooth' not in sys.modules, 'CoreBluetooth loaded eagerly'; "
+            "assert 'tinytouch_ble' not in sys.modules, 'tinytouch_ble loaded eagerly'"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            msg=f"stdout={completed.stdout!r} stderr={completed.stderr!r}",
+        )
+
+    def test_is_ble_port_and_ble_device_id_from_port(self):
+        import tinytouch_transport
+
+        self.assertTrue(tinytouch_transport.is_ble_port("ble:TT-112233445566"))
+        self.assertTrue(tinytouch_transport.is_ble_port("BLE:tt-112233445566"))
+        self.assertFalse(tinytouch_transport.is_ble_port("/dev/cu.usbmodem101"))
+        self.assertFalse(tinytouch_transport.is_ble_port(""))
+
+        self.assertEqual(
+            tinytouch_transport.ble_device_id_from_port("ble:TT-112233445566"),
+            "TT-112233445566",
+        )
+        self.assertEqual(
+            tinytouch_transport.ble_device_id_from_port("BLE:tt-aabbccddeeff"),
+            "TT-AABBCCDDEEFF",
+        )
+        for bad in ("", "ble:", "ble:invalid", "ble:TT-1234", "/dev/cu.usbmodem101", "TT-112233445566"):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad!r}"):
+                tinytouch_transport.ble_device_id_from_port(bad)
+
+    def test_list_endpoints_deduplicates_usb_and_ble_preferring_usb(self):
+        import tinytouch_ble
+        import tinytouch_ports
+        import tinytouch_transport
+
+        fake_ports = [
+            tinytouch_ports.SerialPort(
+                device="/dev/cu.usbmodem101",
+                vid=0x303A,
+                pid=0x4001,
+                serial_number="TT-112233445566",
+                location="1-1",
+            ),
+            # Non-tinyTouch VID/PID and non-tinyTouch serial must be ignored.
+            tinytouch_ports.SerialPort(
+                device="/dev/cu.usbmodem999",
+                vid=0x1234,
+                pid=0x5678,
+                serial_number="TT-999999999999",
+                location="1-2",
+            ),
+            tinytouch_ports.SerialPort(
+                device="/dev/cu.usbmodem888",
+                vid=0x303A,
+                pid=0x4001,
+                serial_number="NOT-TINYTOUCH",
+                location="1-3",
+            ),
+        ]
+        fake_ble_devices = [
+            tinytouch_ble.BleDeviceInfo(
+                device_id="TT-112233445566",
+                cb_uuid="uuid-usb-dup",
+                name="tinyTouch",
+                connected=True,
+            ),
+            tinytouch_ble.BleDeviceInfo(
+                device_id="TT-AABBCCDDEEFF",
+                cb_uuid="uuid-ble-only",
+                name="tinyTouch-2",
+                connected=False,
+            ),
+        ]
+
+        with (
+            mock.patch.object(tinytouch_ports, "comports", return_value=fake_ports),
+            mock.patch.object(
+                tinytouch_ble, "discover_ble_devices", return_value=fake_ble_devices
+            ) as discover_mock,
+        ):
+            endpoints = tinytouch_transport.list_endpoints(include_ble=True)
+            usb_only = tinytouch_transport.list_endpoints(include_ble=False)
+
+        self.assertEqual(
+            endpoints,
+            [
+                tinytouch_transport.TransportEndpoint(
+                    port="/dev/cu.usbmodem101",
+                    device_id="TT-112233445566",
+                    transport="usb",
+                    cb_uuid=None,
+                ),
+                tinytouch_transport.TransportEndpoint(
+                    port="ble:TT-AABBCCDDEEFF",
+                    device_id="TT-AABBCCDDEEFF",
+                    transport="ble",
+                    cb_uuid="uuid-ble-only",
+                ),
+            ],
+        )
+        self.assertEqual(
+            usb_only,
+            [
+                tinytouch_transport.TransportEndpoint(
+                    port="/dev/cu.usbmodem101",
+                    device_id="TT-112233445566",
+                    transport="usb",
+                    cb_uuid=None,
+                ),
+            ],
+        )
+        discover_mock.assert_called_once_with(active_scan=False)
+
+    def test_list_endpoints_tolerates_ble_unavailable_and_permission_errors(self):
+        import tinytouch_ble
+        import tinytouch_ports
+        import tinytouch_transport
+
+        fake_ports = [
+            tinytouch_ports.SerialPort(
+                device="/dev/cu.usbmodem101",
+                vid=0x303A,
+                pid=0x4001,
+                serial_number="TT-112233445566",
+                location="1-1",
+            ),
+        ]
+        expected = [
+            tinytouch_transport.TransportEndpoint(
+                port="/dev/cu.usbmodem101",
+                device_id="TT-112233445566",
+                transport="usb",
+                cb_uuid=None,
+            ),
+        ]
+
+        for error in (
+            tinytouch_ble.BleUnavailableError("Bluetooth is turned off"),
+            tinytouch_ble.BlePermissionError("Bluetooth access is denied"),
+        ):
+            with (
+                mock.patch.object(tinytouch_ports, "comports", return_value=fake_ports),
+                mock.patch.object(tinytouch_ble, "discover_ble_devices", side_effect=error),
+            ):
+                self.assertEqual(tinytouch_transport.list_endpoints(include_ble=True), expected)
+
+    def test_open_transport_selects_ble_or_serial(self):
+        import serial
+        import tinytouch_ble
+        import tinytouch_transport
+
+        fake_ble_conn = object()
+        fake_serial_conn = object()
+
+        with (
+            mock.patch.object(
+                tinytouch_ble, "BleConsoleConnection", return_value=fake_ble_conn
+            ) as ble_cls,
+            mock.patch.object(
+                serial, "Serial", return_value=fake_serial_conn
+            ) as serial_cls,
+        ):
+            ble_transport = tinytouch_transport.open_transport(
+                "ble:TT-AABBCCDDEEFF", timeout=0.5, write_timeout=3.0
+            )
+            usb_transport = tinytouch_transport.open_transport(
+                "/dev/cu.usbmodem101", timeout=0.5, write_timeout=3.0
+            )
+
+        self.assertIs(ble_transport, fake_ble_conn)
+        self.assertIs(usb_transport, fake_serial_conn)
+        ble_cls.assert_called_once_with(
+            "ble:TT-AABBCCDDEEFF", timeout=0.5, write_timeout=3.0
+        )
+        serial_cls.assert_called_once_with(
+            "/dev/cu.usbmodem101", 115200, timeout=0.5, write_timeout=3.0
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
