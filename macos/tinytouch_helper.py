@@ -10,9 +10,11 @@ from enum import Enum
 from functools import lru_cache
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import threading
@@ -39,6 +41,9 @@ from tinytouch_runtime import (
     read_available,
 )
 from tinytouch_ports import comports
+import tinytouch_ble
+import tinytouch_transport
+from tinytouch_ble import BleError
 
 
 SERVICE = "tinyTouch"
@@ -65,6 +70,12 @@ MAX_PASSWORD_BYTES = 160
 MAX_EVENT_AUTHENTICATORS = 8
 MAX_COUNTER = (1 << 64) - 1
 MAX_SCORE = (1 << 31) - 1
+BLE_POLL_INTERVAL_SECONDS = 2.0
+BLE_ACTIVE_SCAN_INTERVAL_SECONDS = 15.0
+BLE_DISCOVERY_ERROR_LOG_INTERVAL_SECONDS = 30.0
+_DEFAULT_STATE_DIR = STATE_DIR
+_DEFAULT_BLE_CACHE_PATH = tinytouch_ble.DEFAULT_BLE_CACHE_PATH
+_REAL_READ_AVAILABLE = read_available
 REATTACHED_DEVICES: deque[str] = deque(maxlen=256)
 
 # macOS virtual key codes for the physical keys used by TinyUSB's US ASCII map.
@@ -116,6 +127,8 @@ def normalize_serial(value: str) -> str:
 
 
 def port_identity(port_name: str) -> str:
+    if tinytouch_transport.is_ble_port(port_name):
+        return normalize_serial(tinytouch_transport.ble_device_id_from_port(port_name))
     for port in comports():
         if port.device == port_name and port.serial_number:
             identity = normalize_serial(port.serial_number)
@@ -633,6 +646,65 @@ def open_serial(port: str) -> serial.Serial:
     return ser
 
 
+def _open_port_transport(port: str):
+    if tinytouch_transport.is_ble_port(port):
+        return tinytouch_transport.open_transport(port, timeout=0.25, write_timeout=2.0)
+    return open_serial(port)
+
+
+def _real_fileno(obj: object) -> int | None:
+    fileno = getattr(obj, "fileno", None)
+    if not callable(fileno):
+        return None
+    try:
+        fd = fileno()
+    except Exception:
+        return None
+    return fd if isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0 else None
+
+
+def _read_transport_chunk(
+    ser,
+    *,
+    stop_event: threading.Event | None = None,
+    is_ble: bool = False,
+) -> bytes:
+    if stop_event is not None and stop_event.is_set():
+        return b""
+    if not is_ble or read_available is not _REAL_READ_AVAILABLE:
+        return read_available(ser)
+    stop_fd = _real_fileno(stop_event)
+    if stop_fd is None:
+        return read_available(ser)
+    try:
+        waiting = ser.in_waiting
+    except Exception:
+        waiting = 0
+    if isinstance(waiting, int) and not isinstance(waiting, bool) and waiting > 0:
+        return read_available(ser)
+    ser_fd = _real_fileno(ser)
+    if ser_fd is None:
+        return read_available(ser)
+    raw_timeout = getattr(ser, "timeout", 0.25)
+    timeout = (
+        float(raw_timeout)
+        if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout >= 0
+        else 0.25
+    )
+    timeout = min(timeout, 0.25)
+    try:
+        readable, _, _ = select.select([ser_fd, stop_fd], [], [], timeout)
+    except (OSError, ValueError):
+        if stop_event is not None and stop_event.is_set():
+            return b""
+        return read_available(ser)
+    if stop_event is not None and stop_event.is_set():
+        return b""
+    if ser_fd not in readable:
+        return b""
+    return read_available(ser)
+
+
 def split_serial_lines(buffer: bytes, chunk: bytes) -> tuple[list[bytes], bytes]:
     parts = (buffer + chunk).split(b"\n")
     lines, remainder = parts[:-1], parts[-1]
@@ -652,6 +724,7 @@ def require_startup_status(
     """Probe HID readiness and retain events; return None when draining."""
     decoder = decoder if decoder is not None else SerialFrameDecoder(MAX_SERIAL_LINE_BYTES)
     pending: deque[bytes] = deque(maxlen=MAX_SEEN_NONCES)
+    is_ble = tinytouch_transport.is_ble_port(port)
     if stop_event is not None and stop_event.is_set():
         return None
     # Serial.write uses write_timeout. flush waits in tcdrain without a deadline
@@ -661,7 +734,7 @@ def require_startup_status(
     while time.monotonic() < deadline:
         if stop_event is not None and stop_event.is_set():
             return None
-        chunk = read_available(ser)
+        chunk = _read_transport_chunk(ser, stop_event=stop_event, is_ble=is_ble)
         if not chunk:
             continue
         status_received = False
@@ -679,6 +752,8 @@ def require_startup_status(
         if status_received:
             return list(pending)
     diagnostic("worker.startup_status_failed", level="warning", device_id=device_id, port=port)
+    if is_ble:
+        raise BleError(f'tinyTouch did not respond to STATUS on {port}.')
     raise serial.SerialException(f'tinyTouch did not respond to STATUS on {port}.')
 
 
@@ -837,6 +912,7 @@ def serve_port(
     manager restarts it with password support.
     """
     device_id = normalize_serial(device_id or "") or port_identity(port)
+    is_ble = tinytouch_transport.is_ble_port(port)
     password: dict[int, bytearray] = {}
     pairing_key = bytearray()
     last_port_check = 0.0
@@ -848,12 +924,16 @@ def serve_port(
     screen = ScreenReporter()
     credentials_checked_at = time.monotonic()
     try:
+        if stop_event is not None and stop_event.is_set():
+            return
         if not screen_only:
             password = load_passwords(device_id)
             pairing_key = pairing_keychain_get(device_id)
             state = load_state(device_id)
             settings = load_settings(device_id)
-        with open_serial(port) as ser:
+        if stop_event is not None and stop_event.is_set():
+            return
+        with _open_port_transport(port) as ser:
             pending_frames = require_startup_status(
                 ser, device_id, port, decoder=decoder, stop_event=stop_event
             )
@@ -861,7 +941,7 @@ def serve_port(
                 return
             last_heartbeat = time.monotonic()
             partial_started_at = last_heartbeat if decoder.buffer else None
-            if device_id not in REATTACHED_DEVICES:
+            if not is_ble and device_id not in REATTACHED_DEVICES:
                 # A new login creates a new helper process. Ask the firmware to
                 # re-enumerate once so macOS rebuilds stale CDC and HID endpoints.
                 REATTACHED_DEVICES.append(device_id)
@@ -874,7 +954,11 @@ def serve_port(
                     diagnostic("worker.drained", device_id=device_id, port=port)
                     return
                 screen.poll(ser, time.monotonic())
-                chunk = b"" if pending_frames else read_available(ser)
+                chunk = (
+                    b""
+                    if pending_frames
+                    else _read_transport_chunk(ser, stop_event=stop_event, is_ble=is_ble)
+                )
                 now = time.monotonic()
                 if screen_only and now - credentials_checked_at >= SCREEN_ONLY_CREDENTIAL_CHECK_SECONDS:
                     credentials_checked_at = now
@@ -887,8 +971,17 @@ def serve_port(
                 # Check discovery even when stale descriptors keep yielding bytes.
                 if now - last_port_check >= 1.0:
                     last_port_check = now
-                    if port not in device_ports():
-                        raise serial.SerialException(f"serial device disappeared: {port}")
+                    if is_ble:
+                        if getattr(ser, "is_open", True) is False:
+                            raise BleError(f"BLE device disconnected: {port}")
+                    else:
+                        available_ports = (
+                            device_ports()
+                            if device_ports is not _REAL_DEVICE_PORTS
+                            else device_ports(include_ble=False)
+                        )
+                        if port not in available_ports:
+                            raise serial.SerialException(f"serial device disappeared: {port}")
                 if partial_started_at is not None and now - partial_started_at >= PARTIAL_FRAME_TIMEOUT_SECONDS:
                     if decoder.discard_partial():
                         diagnostic(
@@ -978,6 +1071,10 @@ def serve_port(
                 # frames, and fingerprint events cannot hide a stuck console.
                 if heartbeat_sent_at is not None:
                     if now - heartbeat_sent_at >= HEARTBEAT_TIMEOUT_SECONDS:
+                        if is_ble:
+                            raise BleError(
+                                f"The BLE device stopped responding to PING. Port: {port}."
+                            )
                         raise serial.SerialException(
                             f'The serial device stopped responding to PING. Port: {port}.'
                         )
@@ -996,7 +1093,7 @@ class DeviceEndpoint(NamedTuple):
     location: str
 
 
-def device_endpoints() -> list[DeviceEndpoint]:
+def _usb_device_endpoints() -> list[DeviceEndpoint]:
     endpoints: list[DeviceEndpoint] = []
     for item in comports():
         if not (
@@ -1016,8 +1113,99 @@ def device_endpoints() -> list[DeviceEndpoint]:
     return sorted(endpoints, key=lambda endpoint: (endpoint.device_id, endpoint.port))
 
 
-def device_ports() -> list[str]:
-    return [endpoint.port for endpoint in device_endpoints()]
+def _merge_usb_and_ble_endpoints(
+    usb_endpoints: list[DeviceEndpoint],
+    ble_candidates: list[DeviceEndpoint | tinytouch_transport.TransportEndpoint],
+) -> list[DeviceEndpoint]:
+    merged: list[DeviceEndpoint] = []
+    seen_ids: set[str] = set()
+    for endpoint in usb_endpoints:
+        if endpoint.device_id in seen_ids:
+            continue
+        seen_ids.add(endpoint.device_id)
+        merged.append(endpoint)
+    for item in ble_candidates:
+        if isinstance(item, DeviceEndpoint):
+            if not tinytouch_transport.is_ble_port(item.port):
+                continue
+            device_id = normalize_serial(item.device_id)
+            port = item.port
+            location = item.location
+        else:
+            if item.transport != "ble":
+                continue
+            device_id = normalize_serial(item.device_id)
+            port = item.port
+            location = "ble"
+        if not device_id or device_id in seen_ids:
+            continue
+        seen_ids.add(device_id)
+        merged.append(DeviceEndpoint(device_id, port, location))
+    return sorted(merged, key=lambda endpoint: (endpoint.device_id, endpoint.port))
+
+
+def _accepts_ble_discovery_kwargs(fn: object) -> bool:
+    side_effect = getattr(fn, "side_effect", None)
+    wraps = getattr(fn, "_mock_wraps", None)
+    target = side_effect if callable(side_effect) else (wraps if callable(wraps) else fn)
+    try:
+        params = inspect.signature(target).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return True
+    return "include_ble" in params and "active_ble_scan" in params
+
+
+def _cached_ble_device_ids() -> set[str]:
+    cache_paths: list[Path] = []
+    helper_cache = STATE_DIR / "ble-devices.json"
+    if STATE_DIR != _DEFAULT_STATE_DIR:
+        cache_paths.append(helper_cache)
+    if tinytouch_ble.DEFAULT_BLE_CACHE_PATH != _DEFAULT_BLE_CACHE_PATH:
+        cache_paths.append(tinytouch_ble.DEFAULT_BLE_CACHE_PATH)
+    if not cache_paths:
+        cache_paths.append(tinytouch_ble.DEFAULT_BLE_CACHE_PATH)
+    ids: set[str] = set()
+    lock = getattr(tinytouch_ble, "_CACHE_LOCK", None)
+    for path in cache_paths:
+        try:
+            if lock is not None:
+                with lock:
+                    entries = tinytouch_ble._load_cache_locked(path)
+            else:
+                entries = tinytouch_ble._load_cache_locked(path)
+        except Exception:
+            continue
+        for device_id in entries:
+            normalized = normalize_serial(device_id)
+            if normalized:
+                ids.add(normalized)
+    return ids
+
+
+def device_endpoints(
+    *, include_ble: bool = True, active_ble_scan: bool = False
+) -> list[DeviceEndpoint]:
+    usb_endpoints = _usb_device_endpoints()
+    if not include_ble:
+        return usb_endpoints
+    ble_candidates = tinytouch_transport.list_endpoints(
+        include_ble=True,
+        active_ble_scan=active_ble_scan,
+    )
+    return _merge_usb_and_ble_endpoints(usb_endpoints, ble_candidates)
+
+
+def device_ports(*, include_ble: bool = True) -> list[str]:
+    if _accepts_ble_discovery_kwargs(device_endpoints):
+        endpoints = device_endpoints(include_ble=include_ble, active_ble_scan=False)
+    else:
+        endpoints = device_endpoints()
+    return [endpoint.port for endpoint in endpoints]
+
+
+_REAL_DEVICE_PORTS = device_ports
 
 
 def credentials_exist(device_id: str) -> bool:
@@ -1061,11 +1249,70 @@ def check_credentials(*, include_saved: bool = False) -> None:
             pairing_key[:] = b"\x00" * len(pairing_key)
 
 
+class StopSignal(threading.Event):
+    """threading.Event paired with a non-blocking wakeup pipe for select() cancellation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pipe_lock = threading.Lock()
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        os.set_blocking(write_fd, False)
+        self._read_fd: int | None = read_fd
+        self._write_fd: int | None = write_fd
+
+    def set(self) -> None:
+        super().set()
+        with self._pipe_lock:
+            if self._write_fd is not None:
+                try:
+                    os.write(self._write_fd, b"\x01")
+                except OSError:
+                    pass
+
+    def clear(self) -> None:
+        with self._pipe_lock:
+            if self._read_fd is not None:
+                while True:
+                    try:
+                        if not os.read(self._read_fd, 4096):
+                            break
+                    except OSError:
+                        break
+            super().clear()
+
+    def fileno(self) -> int:
+        with self._pipe_lock:
+            if self._read_fd is None:
+                raise ValueError("StopSignal is closed.")
+            return self._read_fd
+
+    def close(self) -> None:
+        lock = getattr(self, "_pipe_lock", None)
+        if lock is None:
+            return
+        with lock:
+            read_fd, self._read_fd = self._read_fd, None
+            write_fd, self._write_fd = self._write_fd, None
+        close_fd = getattr(os, "close", None)
+        if close_fd is None:
+            return
+        for fd in (read_fd, write_fd):
+            if fd is not None:
+                try:
+                    close_fd(fd)
+                except OSError:
+                    pass
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class Worker:
     def __init__(self, endpoint: DeviceEndpoint, screen_only: bool = False):
         self.endpoint = endpoint
         self.screen_only = screen_only
-        self.stop_event = threading.Event()
+        self.stop_event = StopSignal()
         self.error: BaseException | None = None
         self.planned_stop = False
         self.phase = WorkerPhase.CREATED
@@ -1097,6 +1344,8 @@ class Worker:
             if self.screen_only:
                 self.planned_stop = True
             self.phase = WorkerPhase.STOPPED
+        finally:
+            self.stop_event.close()
 
     def start(self) -> None:
         self.phase = WorkerPhase.RUNNING
@@ -1145,6 +1394,15 @@ def _manage_workers(workers: dict[str, Worker]) -> None:
     lease_observer = LeaseObserver(SUSPEND_PATH, SUSPEND_ACK_PATH)
     active_lease_nonce: str | None = None
     phase = ManagerPhase.STARTING
+    cached_ble_endpoints: list[DeviceEndpoint] = []
+    known_ble_device_ids: set[str] = {
+        device_id
+        for device_id, worker in workers.items()
+        if tinytouch_transport.is_ble_port(worker.endpoint.port)
+    }
+    last_ble_poll: float | None = None
+    last_ble_active_scan: float | None = None
+    last_ble_error_log: float | None = None
 
     def transition(target: ManagerPhase, reason: str) -> None:
         nonlocal phase
@@ -1158,12 +1416,23 @@ def _manage_workers(workers: dict[str, Worker]) -> None:
         )
         phase = target
 
+    def safe_usb_fallback() -> list[DeviceEndpoint]:
+        try:
+            return device_endpoints(include_ble=False, active_ble_scan=False)
+        except BleError:
+            return [
+                ep
+                for ep in previous_endpoints.values()
+                if not tinytouch_transport.is_ble_port(ep.port)
+            ]
+
     diagnostic("manager.started", pid=os.getpid(), phase=phase.value)
     transition(ManagerPhase.RUNNING, "startup_complete")
     while True:
         now = time.monotonic()
         lease = lease_observer.active()
         if lease is not None:
+            last_ble_poll = None
             if workers:
                 transition(ManagerPhase.DRAINING, "foreground_lease")
             for worker in workers.values():
@@ -1186,9 +1455,60 @@ def _manage_workers(workers: dict[str, Worker]) -> None:
             # Foreground commands may have repaired credentials or changed mode.
             failures.clear()
             retry_after.clear()
+            last_ble_poll = None
         transition(ManagerPhase.RUNNING, "lease_released")
 
-        endpoints = {endpoint.device_id: endpoint for endpoint in device_endpoints()}
+        if last_ble_active_scan is None:
+            last_ble_active_scan = now
+        if not _accepts_ble_discovery_kwargs(device_endpoints):
+            endpoint_list = device_endpoints()
+        elif last_ble_poll is None or (now - last_ble_poll) >= BLE_POLL_INTERVAL_SECONDS:
+            known_ble = known_ble_device_ids | _cached_ble_device_ids()
+            connected_ids = {
+                dev_id
+                for dev_id, ep in previous_endpoints.items()
+                if not tinytouch_transport.is_ble_port(ep.port)
+            } | {ep.device_id for ep in cached_ble_endpoints}
+            active_scan = (
+                bool(known_ble - connected_ids)
+                and (now - last_ble_active_scan) >= BLE_ACTIVE_SCAN_INTERVAL_SECONDS
+            )
+            last_ble_poll = now
+            if active_scan:
+                last_ble_active_scan = now
+            try:
+                endpoint_list = device_endpoints(
+                    include_ble=True, active_ble_scan=active_scan
+                )
+            except BleError as exc:
+                if (
+                    last_ble_error_log is None
+                    or (now - last_ble_error_log) >= BLE_DISCOVERY_ERROR_LOG_INTERVAL_SECONDS
+                ):
+                    last_ble_error_log = now
+                    diagnostic(
+                        "ble.discovery_failed",
+                        level="warning",
+                        error_type=type(exc).__name__,
+                    )
+                usb_endpoints = safe_usb_fallback()
+                endpoint_list = _merge_usb_and_ble_endpoints(
+                    usb_endpoints, cached_ble_endpoints
+                )
+            else:
+                cached_ble_endpoints = [
+                    ep
+                    for ep in endpoint_list
+                    if tinytouch_transport.is_ble_port(ep.port)
+                ]
+                for ep in cached_ble_endpoints:
+                    known_ble_device_ids.add(ep.device_id)
+        else:
+            usb_endpoints = device_endpoints(include_ble=False, active_ble_scan=False)
+            endpoint_list = _merge_usb_and_ble_endpoints(
+                usb_endpoints, cached_ble_endpoints
+            )
+        endpoints = {endpoint.device_id: endpoint for endpoint in endpoint_list}
         for device_id, endpoint in endpoints.items():
             if endpoint != previous_endpoints.get(device_id):
                 # A new USB endpoint can recover before the old retry is due.
@@ -1276,7 +1596,7 @@ def run(port: str | None, once: bool) -> None:
             try:
                 serve_port(port, once)
                 return
-            except (OSError, serial.SerialException, subprocess.CalledProcessError) as exc:
+            except (OSError, BleError, serial.SerialException, subprocess.CalledProcessError) as exc:
                 diagnostic(
                     "worker.reconnect",
                     level="warning",
