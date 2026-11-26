@@ -114,20 +114,62 @@ def make_fake_core_bluetooth(
 def make_fake_bleak(
     *,
     discovered: list[object] | None = None,
+    advertising_uuids: list[str] | None = None,
+    central_manager: FakeCentralManager | None = None,
     mtu_size: int = 247,
     serial_bytes: bytes = b"TT-AABBCCDDEEFF",
     connect_error: Exception | None = None,
     write_delay: float = 0.0,
 ):
+    adv_set = {
+        str(addr).lower()
+        for addr in (
+            advertising_uuids
+            if advertising_uuids is not None
+            else [getattr(item, "address", "") for item in (discovered or [])]
+        )
+        if addr
+    }
     state = {
         "clients": [],
         "discovered_calls": [],
         "mtu_size": mtu_size,
         "serial_bytes": serial_bytes,
+        "advertising_uuids": adv_set,
+        "delegate_inits": 0,
     }
 
     class BleakError(Exception):
         pass
+
+    class BleakBluetoothNotAvailableError(BleakError):
+        pass
+
+    class BLEDevice:
+        def __init__(self, address: str, name: str | None = None, details: object = None):
+            self.address = address
+            self.name = name
+            self.details = details
+
+    class _FakeCentralManagerDelegateAlloc:
+        def init(self):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError as exc:
+                raise RuntimeError("CentralManagerDelegate requires running event loop") from exc
+            state["delegate_inits"] += 1
+            delegate = types.SimpleNamespace(central_manager=central_manager)
+
+            async def wait_until_ready():
+                return None
+
+            delegate.wait_until_ready = wait_until_ready
+            return delegate
+
+    class CentralManagerDelegate:
+        @classmethod
+        def alloc(cls):
+            return _FakeCentralManagerDelegateAlloc()
 
     class FakeBleakClient:
         def __init__(self, address_or_ble_device, disconnected_callback=None):
@@ -145,6 +187,19 @@ def make_fake_bleak(
         async def connect(self) -> None:
             if connect_error is not None:
                 raise connect_error
+            target = self.address_or_ble_device
+            if isinstance(target, str):
+                if target.lower() not in state["advertising_uuids"]:
+                    raise BleakError(f"Device with address {target} was not found.")
+            elif isinstance(target, BLEDevice):
+                details = target.details
+                if not (isinstance(details, tuple) and len(details) == 2):
+                    raise BleakError("BLEDevice missing CoreBluetooth details tuple")
+                cb_peripheral, delegate = details
+                if central_manager is not None and getattr(delegate, "central_manager", None) is not central_manager:
+                    raise BleakError("BLEDevice delegate does not match central_manager")
+                if not isinstance(cb_peripheral, FakePeripheral):
+                    raise BleakError("BLEDevice details[0] is not a CBPeripheral")
             self.is_connected = True
 
         async def disconnect(self) -> None:
@@ -184,10 +239,31 @@ def make_fake_bleak(
 
     exc_module = types.ModuleType("bleak.exc")
     exc_module.BleakError = BleakError
+    exc_module.BleakBluetoothNotAvailableError = BleakBluetoothNotAvailableError
+    device_module = types.ModuleType("bleak.backends.device")
+    device_module.BLEDevice = BLEDevice
+    cm_module = types.ModuleType("bleak.backends.corebluetooth.CentralManagerDelegate")
+    cm_module.CentralManagerDelegate = CentralManagerDelegate
+    cb_backend_pkg = types.ModuleType("bleak.backends.corebluetooth")
+    cb_backend_pkg.CentralManagerDelegate = cm_module
+    backends_pkg = types.ModuleType("bleak.backends")
+    backends_pkg.device = device_module
+    backends_pkg.corebluetooth = cb_backend_pkg
+
     module = types.ModuleType("bleak")
     module.BleakClient = FakeBleakClient
     module.BleakScanner = FakeBleakScanner
     module.exc = exc_module
+    module.backends = backends_pkg
+
+    state["modules"] = {
+        "bleak": module,
+        "bleak.exc": exc_module,
+        "bleak.backends": backends_pkg,
+        "bleak.backends.device": device_module,
+        "bleak.backends.corebluetooth": cb_backend_pkg,
+        "bleak.backends.corebluetooth.CentralManagerDelegate": cm_module,
+    }
     return module, exc_module, state
 
 
@@ -234,7 +310,9 @@ class BleConnectionTests(unittest.TestCase):
         import tinytouch_ble
 
         bleak_mod, exc_mod, state = make_fake_bleak(
-            mtu_size=mtu_size, serial_bytes=serial_bytes
+            advertising_uuids=["11111111-2222-3333-4444-555555555555"],
+            mtu_size=mtu_size,
+            serial_bytes=serial_bytes,
         )
         with mock.patch.dict(sys.modules, {"bleak": bleak_mod, "bleak.exc": exc_mod}):
             conn = tinytouch_ble.BleConsoleConnection(
@@ -351,7 +429,10 @@ class BleConnectionTests(unittest.TestCase):
     def test_failed_open_closes_pipe_fds_and_disconnects_cleanly(self):
         import tinytouch_ble
 
-        bleak_mod, exc_mod, state = make_fake_bleak(serial_bytes=b"INVALID-SERIAL")
+        bleak_mod, exc_mod, state = make_fake_bleak(
+            advertising_uuids=["11111111-2222-3333-4444-555555555555"],
+            serial_bytes=b"INVALID-SERIAL",
+        )
         opened_fds: list[int] = []
         real_pipe = os.pipe
 
@@ -377,7 +458,10 @@ class BleConnectionTests(unittest.TestCase):
     def test_write_timeout_raises_timeout_error(self):
         import tinytouch_ble
 
-        bleak_mod, exc_mod, _ = make_fake_bleak(write_delay=0.3)
+        bleak_mod, exc_mod, _ = make_fake_bleak(
+            advertising_uuids=["11111111-2222-3333-4444-555555555555"],
+            write_delay=0.3,
+        )
         with mock.patch.dict(sys.modules, {"bleak": bleak_mod, "bleak.exc": exc_mod}):
             conn = tinytouch_ble.BleConsoleConnection(
                 "11111111-2222-3333-4444-555555555555",
@@ -430,25 +514,165 @@ class BleConnectionTests(unittest.TestCase):
             cache_path = Path(directory) / "ble-devices.json"
             tinytouch_ble.remember_ble_device("tt-aabbccddeeff", cb_uuid, cache_path=cache_path)
 
-            bleak_mod, exc_mod, state = make_fake_bleak(serial_bytes=b"TT-AABBCCDDEEFF")
-            with mock.patch.dict(sys.modules, {"bleak": bleak_mod, "bleak.exc": exc_mod}):
+            fake_cb, manager = make_fake_core_bluetooth(
+                state=5,
+                connected=[FakePeripheral(cb_uuid, name="tinyTouch")],
+                cached=[FakePeripheral(cb_uuid, name="tinyTouch", state=2)],
+            )
+            # Advertising list is empty: only BLEDevice(details=(cb_peripheral, delegate)) can connect.
+            bleak_mod, _, state = make_fake_bleak(
+                advertising_uuids=[],
+                central_manager=manager,
+                serial_bytes=b"TT-AABBCCDDEEFF",
+            )
+            with mock.patch.dict(sys.modules, {**state["modules"], "CoreBluetooth": fake_cb}):
                 conn = tinytouch_ble.BleConsoleConnection(
                     "ble:TT-AABBCCDDEEFF", cache_path=cache_path
                 )
                 try:
                     self.assertEqual(conn.device_id, "TT-AABBCCDDEEFF")
-                    self.assertEqual(state["clients"][0].address_or_ble_device, cb_uuid)
+                    target = state["clients"][0].address_or_ble_device
+                    self.assertIsInstance(target, bleak_mod.backends.device.BLEDevice)
+                    self.assertIsInstance(target.details[0], FakePeripheral)
                 finally:
                     conn.close()
 
             # Mismatched DIS serial number is rejected and disconnected.
-            bad_bleak, bad_exc, bad_state = make_fake_bleak(serial_bytes=b"TT-001122334455")
-            with mock.patch.dict(sys.modules, {"bleak": bad_bleak, "bleak.exc": bad_exc}):
+            bad_cb, bad_manager = make_fake_core_bluetooth(
+                state=5,
+                connected=[FakePeripheral(cb_uuid, name="tinyTouch")],
+                cached=[FakePeripheral(cb_uuid, name="tinyTouch", state=2)],
+            )
+            _, _, bad_state = make_fake_bleak(
+                advertising_uuids=[],
+                central_manager=bad_manager,
+                serial_bytes=b"TT-001122334455",
+            )
+            with mock.patch.dict(sys.modules, {**bad_state["modules"], "CoreBluetooth": bad_cb}):
                 with self.assertRaisesRegex(tinytouch_ble.BleError, "does not match expected"):
                     tinytouch_ble.BleConsoleConnection(
                         "ble:TT-AABBCCDDEEFF", cache_path=cache_path
                     )
             self.assertEqual(bad_state["clients"][0].disconnect_calls, 1)
+
+    def test_non_advertising_connected_device_opens_via_ble_device_details(self):
+        import tinytouch_ble
+
+        cb_uuid = "11111111-2222-3333-4444-555555555555"
+        fake_cb, manager = make_fake_core_bluetooth(
+            state=5,
+            connected=[FakePeripheral(cb_uuid, name="tinyTouch")],
+        )
+        bleak_mod, _, state = make_fake_bleak(
+            discovered=[],
+            advertising_uuids=[],
+            central_manager=manager,
+            serial_bytes=b"TT-AABBCCDDEEFF",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "ble-devices.json"
+            with mock.patch.dict(sys.modules, {**state["modules"], "CoreBluetooth": fake_cb}):
+                conn = tinytouch_ble.BleConsoleConnection(
+                    "ble:TT-AABBCCDDEEFF", cache_path=cache_path
+                )
+                try:
+                    self.assertEqual(conn.device_id, "TT-AABBCCDDEEFF")
+                    self.assertGreaterEqual(state["delegate_inits"], 1)
+                    for client in state["clients"]:
+                        self.assertIsInstance(
+                            client.address_or_ble_device, bleak_mod.backends.device.BLEDevice
+                        )
+                finally:
+                    conn.close()
+
+    def test_concurrent_close_and_write_does_not_raise_attribute_error(self):
+        import tinytouch_ble
+
+        entered_write = threading.Event()
+        release_write = threading.Event()
+        bleak_mod, exc_mod, state = make_fake_bleak(
+            advertising_uuids=["11111111-2222-3333-4444-555555555555"],
+        )
+
+        async def blocking_write(self, char_uuid: str, data: bytes, response: bool = False) -> None:
+            entered_write.set()
+            while not release_write.is_set():
+                await asyncio.sleep(0.005)
+            self.writes.append((char_uuid, bytes(data), response))
+
+        bleak_mod.BleakClient.write_gatt_char = blocking_write
+
+        with mock.patch.dict(sys.modules, {"bleak": bleak_mod, "bleak.exc": exc_mod}):
+            conn = tinytouch_ble.BleConsoleConnection(
+                "11111111-2222-3333-4444-555555555555",
+                write_timeout=2.0,
+            )
+            write_errors: list[BaseException] = []
+
+            def writer():
+                try:
+                    conn.write(b"PING\n")
+                except BaseException as exc:  # noqa: BLE001
+                    write_errors.append(exc)
+
+            thread = threading.Thread(target=writer, daemon=True)
+            thread.start()
+            self.assertTrue(entered_write.wait(timeout=1.0))
+            # Close concurrently while write() is active -> sets self._client = None.
+            close_thread = threading.Thread(target=conn.close, daemon=True)
+            close_thread.start()
+            time.sleep(0.02)
+            release_write.set()
+            thread.join(timeout=2.0)
+            close_thread.join(timeout=2.0)
+
+        for exc in write_errors:
+            self.assertNotIsInstance(exc, AttributeError)
+            self.assertIsInstance(exc, tinytouch_ble.BleError)
+        self.assertEqual(state["clients"][0].disconnect_calls, 1)
+
+    def test_ble_console_connection_surfaces_bluetooth_off_and_permission_errors(self):
+        import tinytouch_ble
+
+        bleak_mod, exc_mod, _ = make_fake_bleak()
+        not_avail_cls = exc_mod.BleakBluetoothNotAvailableError
+
+        # Direct BleakBluetoothNotAvailableError / power-off messages map cleanly.
+        for err in (
+            not_avail_cls("Bluetooth is not powered on"),
+            exc_mod.BleakError("CBManagerStatePoweredOff"),
+            exc_mod.BleakError("Bluetooth adapter is not available"),
+        ):
+            bad_bleak, bad_exc, bad_state = make_fake_bleak(
+                advertising_uuids=["11111111-2222-3333-4444-555555555555"],
+                connect_error=err,
+            )
+            with mock.patch.dict(sys.modules, bad_state["modules"]):
+                with self.assertRaises(tinytouch_ble.BleUnavailableError):
+                    tinytouch_ble.BleConsoleConnection("11111111-2222-3333-4444-555555555555")
+
+        # Permission-denied messages map to BlePermissionError.
+        perm_bleak, perm_exc, perm_state = make_fake_bleak(
+            advertising_uuids=["11111111-2222-3333-4444-555555555555"],
+            connect_error=not_avail_cls("Bluetooth is not authorized for this app"),
+        )
+        with mock.patch.dict(sys.modules, perm_state["modules"]):
+            with self.assertRaises(tinytouch_ble.BlePermissionError):
+                tinytouch_ble.BleConsoleConnection("11111111-2222-3333-4444-555555555555")
+
+        # Cached UUID timeout followed by discover_ble_devices() hitting PoweredOff
+        # must surface BleUnavailableError from PoweredOff (not mask with stale cached_error).
+        cb_uuid = "11111111-2222-3333-4444-555555555555"
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "ble-devices.json"
+            tinytouch_ble.remember_ble_device("TT-AABBCCDDEEFF", cb_uuid, cache_path=cache_path)
+            stale_bleak, stale_exc, stale_state = make_fake_bleak(
+                advertising_uuids=[],  # Forces cached attempt to raise BleakError not found
+            )
+            fake_cb_off, _ = make_fake_core_bluetooth(state=4)
+            with mock.patch.dict(sys.modules, {**stale_state["modules"], "CoreBluetooth": fake_cb_off}):
+                with self.assertRaisesRegex(tinytouch_ble.BleUnavailableError, "turned off"):
+                    tinytouch_ble.BleConsoleConnection("ble:TT-AABBCCDDEEFF", cache_path=cache_path)
 
 
 class BleDiscoveryAndErrorTests(unittest.TestCase):
@@ -462,6 +686,8 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
         )
         bleak_mod, exc_mod, bleak_state = make_fake_bleak(
             discovered=[],
+            advertising_uuids=[],
+            central_manager=manager,
             serial_bytes=b"TT-AABBCCDDEEFF",
         )
 
@@ -469,7 +695,7 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
             cache_path = Path(directory) / "ble-devices.json"
             with mock.patch.dict(
                 sys.modules,
-                {"CoreBluetooth": fake_cb, "bleak": bleak_mod, "bleak.exc": exc_mod},
+                {"CoreBluetooth": fake_cb, **bleak_state["modules"]},
             ):
                 devices = tinytouch_ble.discover_ble_devices(
                     active_scan=True, timeout=0.5, cache_path=cache_path
@@ -486,6 +712,10 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
                     ],
                 )
                 self.assertEqual(len(bleak_state["clients"]), 1)
+                self.assertIsInstance(
+                    bleak_state["clients"][0].address_or_ble_device,
+                    bleak_mod.backends.device.BLEDevice,
+                )
                 self.assertEqual(bleak_state["clients"][0].disconnect_calls, 1)
                 self.assertTrue(cache_path.is_file())
                 self.assertEqual(cache_path.stat().st_mode & 0o777, 0o600)
@@ -505,7 +735,8 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
                 cached_after_forget = json.loads(cache_path.read_text(encoding="utf-8"))
                 self.assertEqual(cached_after_forget["devices"], {})
 
-        self.assertEqual(len(manager.retrieved_service_uuids), 2)
+        # 1st discover_ble_devices + cold-cache _resolve_bleak_target + 2nd cached discover_ble_devices
+        self.assertEqual(len(manager.retrieved_service_uuids), 3)
 
     def test_discovery_merges_connected_cached_and_active_scan_devices(self):
         import tinytouch_ble
@@ -524,7 +755,10 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
             types.SimpleNamespace(address=connected_uuid, name="tinyTouch"),
             types.SimpleNamespace(address=scanned_uuid, name="tinyTouch-Adv"),
         ]
-        bleak_mod, exc_mod, _ = make_fake_bleak(discovered=scanned_devices)
+        bleak_mod, exc_mod, bleak_state = make_fake_bleak(
+            discovered=scanned_devices,
+            central_manager=manager,
+        )
 
         serial_by_target = {
             connected_uuid: bytearray(b"TT-111111111111"),
@@ -543,7 +777,7 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
             )
             with mock.patch.dict(
                 sys.modules,
-                {"CoreBluetooth": fake_cb, "bleak": bleak_mod, "bleak.exc": exc_mod},
+                {"CoreBluetooth": fake_cb, **bleak_state["modules"]},
             ):
                 devices = tinytouch_ble.discover_ble_devices(
                     active_scan=True, timeout=0.5, cache_path=cache_path
@@ -601,6 +835,40 @@ class BleDiscoveryAndErrorTests(unittest.TestCase):
                     "System Settings → Privacy & Security → Bluetooth",
                     str(perm_ctx.exception),
                 )
+
+    def test_open_central_manager_pumps_runloop_when_dispatch_queue_unavailable(self):
+        import tinytouch_ble
+
+        fake_cb, manager = make_fake_core_bluetooth(state=0)
+
+        class _FakeDelegateInstance:
+            def __init__(self) -> None:
+                self.ready_event = threading.Event()
+
+        class _FakeDelegateClass:
+            @classmethod
+            def alloc(cls):
+                return types.SimpleNamespace(init=_FakeDelegateInstance)
+
+        pump_calls: list[float] = []
+
+        def fake_pump(seconds: float) -> None:
+            pump_calls.append(seconds)
+            manager._state = 5
+            if manager.delegate is not None:
+                manager.delegate.ready_event.set()
+
+        with (
+            mock.patch.dict(sys.modules, {"CoreBluetooth": fake_cb, "dispatch": None}),
+            mock.patch.object(tinytouch_ble, "_get_cb_delegate_class", return_value=_FakeDelegateClass),
+            mock.patch.object(tinytouch_ble, "_pump_runloop", side_effect=fake_pump),
+        ):
+            opened_manager, opened_delegate = tinytouch_ble._open_central_manager(fake_cb)
+
+        self.assertIs(opened_manager, manager)
+        self.assertIsNotNone(opened_delegate)
+        self.assertEqual(len(pump_calls), 1)
+        self.assertEqual(opened_manager.state(), 5)
 
 
 if __name__ == "__main__":
