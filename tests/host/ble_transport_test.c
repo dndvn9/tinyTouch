@@ -120,8 +120,8 @@ static void test_inactive_and_unencrypted_gating(void) {
   assert(ble_transport_is_active());
   assert(!ble_transport_is_connected());
 
-  // Connect without encryption: subscribing must be ignored and forced notify flags
-  // with encrypted=false must STILL deny readiness and emissions (Review Focus #3).
+  // Connect without encryption: subscribing early before ENC_CHANGE must STILL
+  // keep readiness false and refuse sends while unencrypted (Review Focus #3).
   uint32_t s0 = ble_transport_session_id();
   ble_transport_on_connect(7);
   assert(ble_transport_is_connected());
@@ -132,7 +132,26 @@ static void test_inactive_and_unencrypted_gating(void) {
   ble_transport_on_subscribe(BLE_TEST_HANDLE_HID, true);
   assert(!ble_transport_console_ready());
   assert(!ble_transport_hid_ready());
+  assert(!ble_transport_console_write("OK PONG 6\r\n", 11, mock_now_us + 50000));
+  assert(!ble_transport_hid_send_report(0x02, key_a));
+  assert(emitted_count == 0);
 
+  // Failed encryption change must keep encrypted=false and readiness false.
+  ble_transport_on_enc_change(5, true);
+  assert(!ble_transport_is_encrypted());
+  assert(!ble_transport_console_ready());
+  assert(!ble_transport_hid_ready());
+
+  // Once ENC_CHANGE succeeds, prior CCCD subscriptions become ready
+  // immediately without requiring a second CCCD write.
+  ble_transport_on_enc_change(0, true);
+  assert(ble_transport_is_encrypted());
+  assert(ble_transport_console_ready());
+  assert(ble_transport_hid_ready());
+
+  // Even with forced notify flags, dropping encryption MUST gate readiness
+  // and refuse emissions immediately.
+  ble_transport_on_enc_change(0, false);
   ble_test_set_notify_flags(true, true, false);
   assert(ble_transport_is_connected());
   assert(!ble_transport_is_encrypted());
@@ -141,12 +160,6 @@ static void test_inactive_and_unencrypted_gating(void) {
   assert(!ble_transport_console_write("OK PONG 6\r\n", 11, mock_now_us + 50000));
   assert(!ble_transport_hid_send_report(0x02, key_a));
   assert(emitted_count == 0);
-
-  // Failed encryption change must keep encrypted=false.
-  ble_transport_on_enc_change(5, true);
-  assert(!ble_transport_is_encrypted());
-  assert(!ble_transport_console_ready());
-  assert(!ble_transport_hid_ready());
 }
 
 static void test_encrypted_without_cccd_and_with_cccd_chunking(void) {
@@ -318,12 +331,17 @@ static void test_disconnect_bonds_and_stop(void) {
   ble_test_bond_count = 2;
   assert(ble_transport_has_bonds());
 
+  // Partial RX bytes from the disconnected session must be purged on disconnect.
+  ble_transport_on_rx((const uint8_t *)"STALE", 5);
+  assert(ble_transport_console_available() == 5);
+
   ble_transport_on_disconnect();
   assert(ble_transport_session_id() == session_connected + 1);
   assert(!ble_transport_is_connected());
   assert(!ble_transport_is_encrypted());
   assert(!ble_transport_console_ready());
   assert(!ble_transport_hid_ready());
+  assert(ble_transport_console_available() == 0);
   assert(disconnect_cb_count == 1);
 
   assert(ble_transport_clear_bonds());

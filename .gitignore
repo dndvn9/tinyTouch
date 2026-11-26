@@ -10,6 +10,7 @@ firmware/tiny_touch_unified/build-local/
 firmware/tiny_touch_unified/build-recovery/
 firmware/tiny_touch_unified/.cache/
 firmware/tiny_touch_unified/managed_components/
+firmware/tiny_touch_unified/sdkconfig
 firmware/tiny_touch_unified/sdkconfig.old
 build/
 dist/

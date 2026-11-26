@@ -178,6 +178,11 @@ static bool ble_hid_ready_locked(void) {
   return ble_active_hid_handle_locked() != 0;
 }
 
+static void ble_delay_ms(uint32_t ms) {
+  TickType_t ticks = pdMS_TO_TICKS(ms);
+  vTaskDelay(ticks > 0 ? ticks : 1);
+}
+
 static void ble_clear_rx_buffer(void) {
   lock_rx();
   rx_head = 0;
@@ -211,13 +216,12 @@ static void ble_transport_on_enc_change(int status, bool encrypted) {
 
 static void ble_transport_on_subscribe(uint16_t attr_handle, bool cur_notify) {
   lock_state();
-  bool enabled = ble_state.encrypted && cur_notify;
   if (attr_handle == ble_tx_attr_handle()) {
-    ble_state.tx_notify_enabled = enabled;
+    ble_state.tx_notify_enabled = cur_notify;
   } else if (attr_handle == ble_hid_attr_handle()) {
-    ble_state.hid_notify_enabled = enabled;
+    ble_state.hid_notify_enabled = cur_notify;
   } else if (attr_handle == ble_boot_hid_attr_handle()) {
-    ble_state.boot_hid_notify_enabled = enabled;
+    ble_state.boot_hid_notify_enabled = cur_notify;
   }
   unlock_state();
 }
@@ -249,6 +253,7 @@ static void ble_transport_on_disconnect(void) {
   cb = ble_state.disconnect_cb;
   unlock_state();
 
+  ble_clear_rx_buffer();
   host_pairing_usb_reset();
   if (cb) {
     cb();
@@ -712,6 +717,15 @@ static bool ble_is_stopping(void) {
   return stopping;
 }
 
+static bool ble_is_active_conn(uint16_t conn_handle) {
+  lock_state();
+  bool match = ble_state.connected &&
+               ble_state.conn_handle != BLE_CONN_HANDLE_NONE &&
+               conn_handle == ble_state.conn_handle;
+  unlock_state();
+  return match;
+}
+
 static bool ble_start_advertising(void) {
   if (ble_is_stopping()) {
     return false;
@@ -797,6 +811,9 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg) {
       return 0;
 
     case BLE_GAP_EVENT_ENC_CHANGE: {
+      if (!ble_is_active_conn(event->enc_change.conn_handle)) {
+        return 0;
+      }
       bool enc = false;
       struct ble_gap_conn_desc desc;
       if (event->enc_change.status == 0 &&
@@ -807,19 +824,17 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg) {
       return 0;
     }
 
-    case BLE_GAP_EVENT_SUBSCRIBE: {
-      lock_state();
-      uint16_t active_ch = ble_state.conn_handle;
-      unlock_state();
-      if (event->subscribe.conn_handle == active_ch) {
+    case BLE_GAP_EVENT_SUBSCRIBE:
+      if (ble_is_active_conn(event->subscribe.conn_handle)) {
         ble_transport_on_subscribe(event->subscribe.attr_handle,
                                    event->subscribe.cur_notify != 0);
       }
       return 0;
-    }
 
     case BLE_GAP_EVENT_MTU:
-      ble_transport_on_mtu(event->mtu.value);
+      if (ble_is_active_conn(event->mtu.conn_handle)) {
+        ble_transport_on_mtu(event->mtu.value);
+      }
       return 0;
 
     case BLE_GAP_EVENT_REPEAT_PAIRING: {
@@ -864,11 +879,12 @@ static void ble_host_task(void *param) {
 static void ble_clear_bonds_disconnect_cb(void *arg) {
   (void)arg;
   lock_state();
-  bool active = ble_state.active;
-  bool connected = ble_state.connected;
+  bool should_term = ble_state.active && !ble_state.stopping &&
+                     ble_state.connected &&
+                     ble_state.conn_handle != BLE_CONN_HANDLE_NONE;
   uint16_t ch = ble_state.conn_handle;
   unlock_state();
-  if (active && connected && ch != BLE_CONN_HANDLE_NONE) {
+  if (should_term) {
     (void)ble_gap_terminate(ch, BLE_ERR_REM_USER_CONN_TERM);
   }
 }
@@ -1138,7 +1154,7 @@ bool ble_transport_console_write(const char *data, size_t len,
       if (esp_timer_get_time() >= deadline_us) {
         return false;
       }
-      vTaskDelay(pdMS_TO_TICKS(5));
+      ble_delay_ms(5);
     } else {
       return false;
     }
@@ -1184,7 +1200,7 @@ bool ble_transport_hid_send_report(uint8_t modifier, const uint8_t keys[6]) {
       return true;
     }
     if (rc == BLE_HS_ENOMEM && esp_timer_get_time() < deadline) {
-      vTaskDelay(pdMS_TO_TICKS(5));
+      ble_delay_ms(5);
       continue;
     }
     return false;
@@ -1194,14 +1210,14 @@ bool ble_transport_hid_send_report(uint8_t modifier, const uint8_t keys[6]) {
 void ble_transport_disconnect_and_stop(void) {
   lock_state();
   bool was_active = ble_state.active;
+  if (!was_active) {
+    unlock_state();
+    return;
+  }
   bool was_connected = ble_state.connected;
   uint16_t conn_handle = ble_state.conn_handle;
   ble_state.stopping = true;
   unlock_state();
-
-  if (!was_active) {
-    return;
-  }
 
 #ifndef TINYTOUCH_BLE_HOST_TEST
   if (clear_bonds_timer) {
@@ -1213,7 +1229,7 @@ void ble_transport_disconnect_and_stop(void) {
     TickType_t start = xTaskGetTickCount();
     while (ble_transport_is_connected() &&
            (xTaskGetTickCount() - start) < pdMS_TO_TICKS(BLE_DISCONNECT_WAIT_MS)) {
-      vTaskDelay(pdMS_TO_TICKS(10));
+      ble_delay_ms(10);
     }
   }
   if (nimble_port_stop() == 0) {
