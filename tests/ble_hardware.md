@@ -94,3 +94,16 @@ Prerequisites:
    - Run `tinytouch mode piv`, approve with an enrolled finger, and unplug and
      reconnect USB when prompted. Confirm `tinytouch status` reports `mode=piv`
      and `ble=0`, and verify PIV authentication works normally with BLE off.
+
+## Battery-powered BLE
+
+- Power the board from a metered supply at the battery input with USB unplugged.
+  Keep the board, sensor, supply voltage and Mac position the same for both
+  firmware versions. Disable automatic reconnection during the advertising test.
+- Capture advertisements at boot and after disconnect. Verify a 20 ms base
+  interval for the first 30 seconds, then 760 ms while still discoverable.
+  Pair or reconnect in the slow phase and unlock with a fingerprint.
+- Record mean battery-input current over 60 seconds in slow advertising and
+  again over 60 seconds connected and idle. Compare each with the corresponding
+  baseline. Check the negotiated interval and peripheral latency in the BLE
+  trace, then verify the first touch after idle and a complete BLE OTA transfer.

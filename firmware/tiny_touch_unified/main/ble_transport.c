@@ -726,7 +726,7 @@ static bool ble_is_active_conn(uint16_t conn_handle) {
   return match;
 }
 
-static bool ble_start_advertising(void) {
+static bool ble_start_advertising(bool fast) {
   if (ble_is_stopping()) {
     return false;
   }
@@ -766,7 +766,10 @@ static bool ble_start_advertising(void) {
   adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
   adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
 
-  rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &adv_params,
+  adv_params.itvl_min = fast ? BLE_GAP_ADV_ITVL_MS(20) : BLE_GAP_ADV_ITVL_MS(760);
+  adv_params.itvl_max = adv_params.itvl_min;
+
+  rc = ble_gap_adv_start(own_addr_type, NULL, fast ? 30000 : BLE_HS_FOREVER, &adv_params,
                          ble_gap_event_cb, NULL);
   if (rc != 0 && rc != BLE_HS_EALREADY) {
     ESP_LOGE(TAG, "ble_gap_adv_start failed: rc=%d", rc);
@@ -786,27 +789,27 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg) {
         struct ble_gap_upd_params upd = {
           .itvl_min = 12,
           .itvl_max = 24,
-          .latency = 0,
+          .latency = 4,  // Permit up to 150 ms between idle events at the 30 ms maximum.
           .supervision_timeout = 400,
           .min_ce_len = 0,
           .max_ce_len = 0,
         };
         (void)ble_gap_update_params(ch, &upd);
       } else if (!ble_is_stopping()) {
-        (void)ble_start_advertising();
+        (void)ble_start_advertising(true);
       }
       return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
       ble_transport_on_disconnect();
       if (!ble_is_stopping()) {
-        (void)ble_start_advertising();
+        (void)ble_start_advertising(true);
       }
       return 0;
 
     case BLE_GAP_EVENT_ADV_COMPLETE:
       if (!ble_is_stopping() && !ble_transport_is_connected()) {
-        (void)ble_start_advertising();
+        (void)ble_start_advertising(event->adv_complete.reason != BLE_HS_ETIMEOUT);
       }
       return 0;
 
@@ -863,7 +866,7 @@ static void ble_on_sync(void) {
   if (rc == 0) {
     rc = ble_hs_id_infer_auto(0, &own_addr_type);
   }
-  bool ok = (rc == 0) && ble_start_advertising();
+  bool ok = (rc == 0) && ble_start_advertising(true);
   sync_succeeded = ok;
   if (sync_sem) {
     (void)xSemaphoreGive(sync_sem);
