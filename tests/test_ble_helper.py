@@ -745,6 +745,75 @@ class BleHelperManagerCadenceAndErrorsTests(unittest.TestCase):
         sleep.assert_called_once_with(1)
         diag.assert_called_once_with("worker.reconnect", level="warning", error_type="BleError")
 
+    def test_usb_worker_in_ble_mode_switches_to_ble_when_ble_peripheral_present(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            opened_ports: list[str] = []
+            ble_connected = threading.Event()
+            usb_ports = [SerialPort(USB_PORT, 0x303A, 0x4001, DEVICE_ID, "1-1")]
+            ble_devices = [
+                BleDeviceInfo(
+                    device_id=DEVICE_ID,
+                    cb_uuid="11111111-2222-3333-4444-555555555555",
+                    name="tinyTouch",
+                    connected=True,
+                )
+            ]
+
+            def fake_open_transport(port: str, *, timeout=0.25, write_timeout=2.0):
+                _ = (timeout, write_timeout)
+                opened_ports.append(port)
+
+                def on_write(conn: PipeBleTransport, payload: bytes) -> None:
+                    if payload == b"STATUS\n":
+                        conn.push_rx(b"OK STATUS protocol=6 mode=ble ble=1 ble_connected=yes\r\n")
+                        if port == BLE_PORT:
+                            ble_connected.set()
+
+                return PipeBleTransport(on_write=on_write)
+
+            tick = 0
+            real_sleep = time.sleep
+
+            def fake_sleep(seconds):
+                nonlocal tick
+                tick += 1
+                if ble_connected.is_set() or tick > 50:
+                    raise EndManager()
+                real_sleep(min(seconds, 0.02))
+
+            with (
+                mock.patch.object(helper, "STATE_DIR", root),
+                mock.patch.object(helper, "REATTACHED_DEVICES", []),
+                mock.patch.object(helper, "comports", return_value=usb_ports),
+                mock.patch.object(tinytouch_ble, "discover_ble_devices", return_value=ble_devices),
+                mock.patch.object(helper, "open_serial", side_effect=fake_open_transport),
+                mock.patch.object(tinytouch_transport, "open_transport", side_effect=fake_open_transport),
+                mock.patch.object(helper, "credentials_exist", return_value=True),
+                mock.patch.object(helper, "load_passwords", return_value={0: bytearray(b"pw")}),
+                mock.patch.object(helper, "pairing_keychain_get", return_value=bytearray(KEY)),
+                mock.patch.object(helper, "load_settings", return_value={"keyboard_layout": "us"}),
+                mock.patch.object(helper, "load_state", return_value={"seen_nonces": []}),
+                mock.patch.object(helper, "screen_state", return_value="UNLOCKED"),
+                mock.patch.object(helper.LeaseObserver, "active", return_value=None),
+                mock.patch.object(helper.time, "sleep", side_effect=fake_sleep),
+                mock.patch.object(helper, "diagnostic") as diag,
+            ):
+                with self.assertRaises(EndManager):
+                    helper._manage_workers({})
+
+            self.assertEqual(opened_ports[:2], [USB_PORT, BLE_PORT])
+            self.assertTrue(ble_connected.is_set())
+            self.assertFalse(
+                any(call.args and call.args[0] == "worker.failed" for call in diag.call_args_list)
+            )
+            self.assertFalse(
+                any(
+                    call.args and call.args[0] == "worker.usb_reattach_requested"
+                    for call in diag.call_args_list
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -192,8 +192,13 @@ static void ble_clear_rx_buffer(void) {
   unlock_rx();
 }
 
-static void ble_transport_on_connect(uint16_t conn_handle) {
-  lock_state();
+static bool ble_attach_conn_locked(uint16_t conn_handle) {
+  if (conn_handle == BLE_CONN_HANDLE_NONE || ble_state.stopping) {
+    return false;
+  }
+  if (ble_state.connected && ble_state.conn_handle == conn_handle) {
+    return true;
+  }
   ble_state.connected = true;
   ble_state.encrypted = false;
   ble_state.tx_notify_enabled = false;
@@ -205,32 +210,87 @@ static void ble_transport_on_connect(uint16_t conn_handle) {
   ble_state.conn_mtu = BLE_MIN_ATT_MTU;
   ble_state.session_id++;
   memset(ble_state.last_hid_input, 0, sizeof(ble_state.last_hid_input));
+  return true;
+}
+
+static bool ble_match_or_attach_conn_locked(uint16_t conn_handle) {
+  if (conn_handle == BLE_CONN_HANDLE_NONE || ble_state.stopping) {
+    return false;
+  }
+  if (!ble_state.connected) {
+    // ESP-IDF NimBLE defers BLE_GAP_EVENT_CONNECT on peripheral links until
+    // remote version/feature queries finish, so bonded LTK encryption and
+    // restored CCCD subscriptions can arrive before BLE_GAP_EVENT_CONNECT.
+    return ble_attach_conn_locked(conn_handle);
+  }
+  return ble_state.conn_handle == conn_handle;
+}
+
+static void ble_transport_on_connect(uint16_t conn_handle) {
+  lock_state();
+  (void)ble_attach_conn_locked(conn_handle);
   unlock_state();
 }
 
-static void ble_transport_on_enc_change(int status, bool encrypted) {
+static void ble_transport_on_enc_change_for_conn(uint16_t conn_handle,
+                                                 int status, bool encrypted) {
   lock_state();
-  ble_state.encrypted = (status == 0 && encrypted);
-  unlock_state();
-}
-
-static void ble_transport_on_subscribe(uint16_t attr_handle, bool cur_notify) {
-  lock_state();
-  if (attr_handle == ble_tx_attr_handle()) {
-    ble_state.tx_notify_enabled = cur_notify;
-  } else if (attr_handle == ble_hid_attr_handle()) {
-    ble_state.hid_notify_enabled = cur_notify;
-  } else if (attr_handle == ble_boot_hid_attr_handle()) {
-    ble_state.boot_hid_notify_enabled = cur_notify;
+  if (ble_match_or_attach_conn_locked(conn_handle)) {
+    if (status == 0) {
+      ble_state.encrypted = encrypted;
+    } else if (!encrypted) {
+      ble_state.encrypted = false;
+    }
   }
   unlock_state();
 }
 
-static void ble_transport_on_mtu(uint16_t mtu) {
+static void ble_transport_on_subscribe_for_conn(uint16_t conn_handle,
+                                                uint16_t attr_handle,
+                                                bool cur_notify) {
   lock_state();
-  ble_state.conn_mtu = mtu >= BLE_MIN_ATT_MTU ? mtu : BLE_MIN_ATT_MTU;
+  if (ble_match_or_attach_conn_locked(conn_handle)) {
+    if (attr_handle == ble_tx_attr_handle()) {
+      ble_state.tx_notify_enabled = cur_notify;
+    } else if (attr_handle == ble_hid_attr_handle()) {
+      ble_state.hid_notify_enabled = cur_notify;
+    } else if (attr_handle == ble_boot_hid_attr_handle()) {
+      ble_state.boot_hid_notify_enabled = cur_notify;
+    }
+  }
   unlock_state();
 }
+
+static void ble_transport_on_mtu_for_conn(uint16_t conn_handle, uint16_t mtu) {
+  lock_state();
+  if (ble_match_or_attach_conn_locked(conn_handle)) {
+    ble_state.conn_mtu = mtu >= BLE_MIN_ATT_MTU ? mtu : BLE_MIN_ATT_MTU;
+  }
+  unlock_state();
+}
+
+#ifdef TINYTOUCH_BLE_HOST_TEST
+static void ble_transport_on_enc_change(int status, bool encrypted) {
+  lock_state();
+  uint16_t ch = ble_state.conn_handle;
+  unlock_state();
+  ble_transport_on_enc_change_for_conn(ch, status, encrypted);
+}
+
+static void ble_transport_on_subscribe(uint16_t attr_handle, bool cur_notify) {
+  lock_state();
+  uint16_t ch = ble_state.conn_handle;
+  unlock_state();
+  ble_transport_on_subscribe_for_conn(ch, attr_handle, cur_notify);
+}
+
+static void ble_transport_on_mtu(uint16_t mtu) {
+  lock_state();
+  uint16_t ch = ble_state.conn_handle;
+  unlock_state();
+  ble_transport_on_mtu_for_conn(ch, mtu);
+}
+#endif
 
 static void ble_transport_on_protocol_mode_write(uint8_t mode) {
   lock_state();
@@ -785,7 +845,16 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg) {
       if (event->connect.status == 0) {
         uint16_t ch = event->connect.conn_handle;
         ble_transport_on_connect(ch);
-        (void)ble_gap_security_initiate(ch);
+        uint16_t current_mtu = ble_att_mtu(ch);
+        if (current_mtu > BLE_MIN_ATT_MTU) {
+          ble_transport_on_mtu_for_conn(ch, current_mtu);
+        }
+        bool already_encrypted = ble_conn_is_encrypted(ch);
+        if (already_encrypted) {
+          ble_transport_on_enc_change_for_conn(ch, 0, true);
+        } else {
+          (void)ble_gap_security_initiate(ch);
+        }
         struct ble_gap_upd_params upd = {
           .itvl_min = 12,
           .itvl_max = 24,
@@ -801,7 +870,9 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg) {
       return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
-      ble_transport_on_disconnect();
+      if (ble_is_active_conn(event->disconnect.conn.conn_handle)) {
+        ble_transport_on_disconnect();
+      }
       if (!ble_is_stopping()) {
         (void)ble_start_advertising(true);
       }
@@ -814,30 +885,20 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg) {
       return 0;
 
     case BLE_GAP_EVENT_ENC_CHANGE: {
-      if (!ble_is_active_conn(event->enc_change.conn_handle)) {
-        return 0;
-      }
-      bool enc = false;
-      struct ble_gap_conn_desc desc;
-      if (event->enc_change.status == 0 &&
-          ble_gap_conn_find(event->enc_change.conn_handle, &desc) == 0) {
-        enc = desc.sec_state.encrypted != 0;
-      }
-      ble_transport_on_enc_change(event->enc_change.status, enc);
+      uint16_t ch = event->enc_change.conn_handle;
+      bool enc = ble_conn_is_encrypted(ch);
+      ble_transport_on_enc_change_for_conn(ch, event->enc_change.status, enc);
       return 0;
     }
 
     case BLE_GAP_EVENT_SUBSCRIBE:
-      if (ble_is_active_conn(event->subscribe.conn_handle)) {
-        ble_transport_on_subscribe(event->subscribe.attr_handle,
-                                   event->subscribe.cur_notify != 0);
-      }
+      ble_transport_on_subscribe_for_conn(event->subscribe.conn_handle,
+                                          event->subscribe.attr_handle,
+                                          event->subscribe.cur_notify != 0);
       return 0;
 
     case BLE_GAP_EVENT_MTU:
-      if (ble_is_active_conn(event->mtu.conn_handle)) {
-        ble_transport_on_mtu(event->mtu.value);
-      }
+      ble_transport_on_mtu_for_conn(event->mtu.conn_handle, event->mtu.value);
       return 0;
 
     case BLE_GAP_EVENT_REPEAT_PAIRING: {

@@ -358,6 +358,60 @@ static void test_disconnect_bonds_and_stop(void) {
   assert(!ble_transport_hid_ready());
 }
 
+static void test_preconnect_enc_and_subscribe_preserved(void) {
+  reset_test_harness();
+  ble_test_notify_hook = test_notify_hook;
+  assert(ble_transport_start(on_rx, on_disconnect));
+
+  // ESP-IDF NimBLE can emit ENC_CHANGE, bonding-restored SUBSCRIBE, and MTU
+  // before BLE_GAP_EVENT_CONNECT arrives on peripheral links.
+  uint32_t s0 = ble_transport_session_id();
+  ble_transport_on_enc_change_for_conn(1, 0, true);
+  ble_transport_on_subscribe_for_conn(1, BLE_TEST_HANDLE_HID, true);
+  ble_transport_on_mtu_for_conn(1, 247);
+  assert(ble_transport_is_connected());
+  assert(ble_transport_is_encrypted());
+  assert(ble_transport_hid_ready());
+  assert(!ble_transport_console_ready());
+  assert(ble_transport_session_id() == s0 + 1);
+
+  // Subsequent BLE_GAP_EVENT_CONNECT for the same handle must preserve
+  // encryption, restored CCCD subscriptions, MTU, and session ID.
+  ble_transport_on_connect(1);
+  assert(ble_transport_is_connected());
+  assert(ble_transport_is_encrypted());
+  assert(ble_transport_hid_ready());
+  assert(ble_transport_session_id() == s0 + 1);
+
+  // A stray non-zero SMP status while the link remains encrypted must not
+  // tear down encrypted readiness.
+  ble_transport_on_enc_change_for_conn(1, 13, true);
+  assert(ble_transport_is_encrypted());
+  assert(ble_transport_hid_ready());
+
+  // Events for a mismatched handle must be ignored while handle 1 is active.
+  ble_transport_on_enc_change_for_conn(2, 0, false);
+  ble_transport_on_subscribe_for_conn(2, BLE_TEST_HANDLE_HID, false);
+  assert(ble_transport_is_encrypted());
+  assert(ble_transport_hid_ready());
+
+  // Console subscribe after connect works and uses preserved MTU (247 -> 244).
+  ble_transport_on_subscribe_for_conn(1, BLE_TEST_HANDLE_TX, true);
+  assert(ble_transport_console_ready());
+  uint8_t msg[300];
+  memset(msg, 'Z', sizeof(msg));
+  assert(ble_transport_console_write((const char *)msg, sizeof(msg), mock_now_us + 100000));
+  assert(emitted_count == 2);
+  assert(emitted[0].len == 244 && emitted[1].len == 56);
+
+  // Connecting with a new handle after disconnect resets state cleanly.
+  ble_transport_on_disconnect();
+  assert(!ble_transport_is_connected());
+  assert(!ble_transport_is_encrypted());
+  assert(!ble_transport_hid_ready());
+  assert(!ble_transport_console_ready());
+}
+
 int main(void) {
   test_inactive_and_unencrypted_gating();
   test_encrypted_without_cccd_and_with_cccd_chunking();
@@ -365,5 +419,6 @@ int main(void) {
   test_hid_reports_and_protocol_mode();
   test_rx_ring_buffer_fifo_and_wrap();
   test_disconnect_bonds_and_stop();
+  test_preconnect_enc_and_subscribe_preserved();
   return 0;
 }

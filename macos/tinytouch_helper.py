@@ -720,6 +720,7 @@ def require_startup_status(
     *,
     decoder: SerialFrameDecoder | None = None,
     stop_event: threading.Event | None = None,
+    status_out: dict[str, str] | None = None,
 ) -> list[bytes] | None:
     """Probe HID readiness and retain events; return None when draining."""
     decoder = decoder if decoder is not None else SerialFrameDecoder(MAX_SERIAL_LINE_BYTES)
@@ -745,6 +746,12 @@ def require_startup_status(
                 continue
             if line.startswith("OK STATUS "):
                 status_received = True
+                if status_out is not None:
+                    status_out.clear()
+                    for token in line[len("OK STATUS ") :].split():
+                        if "=" in token:
+                            key, value = token.split("=", 1)
+                            status_out[key] = value
             else:
                 line = resynchronize_event(line, device_id)
                 if re.match(r"EV[0-9]* ", line):
@@ -898,6 +905,14 @@ class ScreenReporter:
             self.sent, self.sent_at = current, now
 
 
+class _SwitchToBleTransport(Exception):
+    """Internal signal that a USB worker discovered mode=ble with a live BLE endpoint."""
+
+    def __init__(self, endpoint: DeviceEndpoint) -> None:
+        super().__init__(endpoint.port)
+        self.endpoint = endpoint
+
+
 def serve_port(
     port: str,
     once: bool = False,
@@ -934,11 +949,31 @@ def serve_port(
         if stop_event is not None and stop_event.is_set():
             return
         with _open_port_transport(port) as ser:
+            status_fields: dict[str, str] = {}
             pending_frames = require_startup_status(
-                ser, device_id, port, decoder=decoder, stop_event=stop_event
+                ser,
+                device_id,
+                port,
+                decoder=decoder,
+                stop_event=stop_event,
+                status_out=status_fields,
             )
             if pending_frames is None or (stop_event is not None and stop_event.is_set()):
                 return
+            if not is_ble and not once and status_fields.get("mode") == "ble":
+                # When tinyTouch is in BLE mode while plugged into USB (e.g. for power),
+                # firmware routes EV/EV2 events and HID typing over BLE. Switch to the
+                # BLE console endpoint whenever this Mac also sees the BLE peripheral.
+                ble_ep = _ble_endpoint_for_device(device_id, active_scan=False)
+                if ble_ep is not None:
+                    diagnostic(
+                        "worker.transport_switch",
+                        device_id=device_id,
+                        port=port,
+                        target_port=ble_ep.port,
+                        mode="ble",
+                    )
+                    raise _SwitchToBleTransport(ble_ep)
             last_heartbeat = time.monotonic()
             partial_started_at = last_heartbeat if decoder.buffer else None
             if not is_ble and device_id not in REATTACHED_DEVICES:
@@ -1308,6 +1343,26 @@ class StopSignal(threading.Event):
         self.close()
 
 
+def _ble_endpoint_for_device(
+    device_id: str, *, active_scan: bool = False
+) -> DeviceEndpoint | None:
+    normalized = normalize_serial(device_id)
+    if not normalized:
+        return None
+    try:
+        ble_devices = tinytouch_ble.discover_ble_devices(active_scan=active_scan)
+    except BleError:
+        return None
+    for item in ble_devices:
+        if normalize_serial(item.device_id) == normalized:
+            return DeviceEndpoint(
+                normalized,
+                f"{tinytouch_ble.BLE_PORT_PREFIX}{normalized}",
+                "ble",
+            )
+    return None
+
+
 class Worker:
     def __init__(self, endpoint: DeviceEndpoint, screen_only: bool = False):
         self.endpoint = endpoint
@@ -1315,6 +1370,7 @@ class Worker:
         self.stop_event = StopSignal()
         self.error: BaseException | None = None
         self.planned_stop = False
+        self.preferred_ble_endpoint: DeviceEndpoint | None = None
         self.phase = WorkerPhase.CREATED
         self.started_at: float | None = None
         self.thread = threading.Thread(
@@ -1331,6 +1387,10 @@ class Worker:
                 device_id=self.endpoint.device_id,
                 screen_only=self.screen_only,
             )
+        except _SwitchToBleTransport as switch:
+            self.preferred_ble_endpoint = switch.endpoint
+            self.planned_stop = True
+            self.phase = WorkerPhase.STOPPED
         except Exception as exc:
             # Tracebacks retain worker frames, serial objects, and password maps.
             exc.__traceback__ = None
@@ -1395,6 +1455,7 @@ def _manage_workers(workers: dict[str, Worker]) -> None:
     active_lease_nonce: str | None = None
     phase = ManagerPhase.STARTING
     cached_ble_endpoints: list[DeviceEndpoint] = []
+    preferred_ble_endpoints: dict[str, DeviceEndpoint] = {}
     known_ble_device_ids: set[str] = {
         device_id
         for device_id, worker in workers.items()
@@ -1455,6 +1516,7 @@ def _manage_workers(workers: dict[str, Worker]) -> None:
             # Foreground commands may have repaired credentials or changed mode.
             failures.clear()
             retry_after.clear()
+            preferred_ble_endpoints.clear()
             last_ble_poll = None
         transition(ManagerPhase.RUNNING, "lease_released")
 
@@ -1509,6 +1571,11 @@ def _manage_workers(workers: dict[str, Worker]) -> None:
                 usb_endpoints, cached_ble_endpoints
             )
         endpoints = {endpoint.device_id: endpoint for endpoint in endpoint_list}
+        for device_id, ble_ep in list(preferred_ble_endpoints.items()):
+            if device_id in endpoints:
+                endpoints[device_id] = ble_ep
+            elif device_id not in workers:
+                preferred_ble_endpoints.pop(device_id, None)
         for device_id, endpoint in endpoints.items():
             if endpoint != previous_endpoints.get(device_id):
                 # A new USB endpoint can recover before the old retry is due.
@@ -1527,10 +1594,25 @@ def _manage_workers(workers: dict[str, Worker]) -> None:
                 continue
             worker.thread.join()
             del workers[device_id]
+            pref_ble = getattr(worker, "preferred_ble_endpoint", None)
+            if isinstance(pref_ble, DeviceEndpoint):
+                preferred_ble_endpoints[device_id] = pref_ble
+                known_ble_device_ids.add(device_id)
+                endpoints[device_id] = pref_ble
+                previous_endpoints[device_id] = pref_ble
+                failures.pop(device_id, None)
+                retry_after[device_id] = now
+                continue
             if worker.planned_stop:
                 failures.pop(device_id, None)
                 retry_after[device_id] = now
                 continue
+            if (
+                tinytouch_transport.is_ble_port(worker.endpoint.port)
+                and device_id in preferred_ble_endpoints
+            ):
+                # BLE console dropped while USB may still be present; re-probe USB.
+                preferred_ble_endpoints.pop(device_id, None)
             if worker.started_at is not None and now - worker.started_at >= 30:
                 failures[device_id] = 0
             failures[device_id] = failures.get(device_id, 0) + 1
